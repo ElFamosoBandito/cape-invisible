@@ -1,5 +1,6 @@
 import contextlib
 import io
+import threading
 import unittest
 from unittest.mock import patch, Mock
 
@@ -364,6 +365,115 @@ class ImageProcessingTests(unittest.TestCase):
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_capture_keeps_latest_frame_and_does_not_replay_stale_frames(self):
+        frames = [np.full((8, 8, 3), value, dtype=np.uint8) for value in (10, 20, 30)]
+        camera = Mock()
+        camera.read.side_effect = [(True, frame) for frame in frames] + [(False, None)]
+        finished = threading.Event()
+        camera.release.side_effect = finished.set
+        capture = cloak.LatestFrameCapture(camera)
+        try:
+            self.assertTrue(finished.wait(timeout=1))
+            ok, frame = capture.read()
+            self.assertTrue(ok)
+            np.testing.assert_array_equal(frame, frames[-1])
+            self.assertEqual(capture.read(), (False, None))
+        finally:
+            capture.release()
+        camera.release.assert_called_once()
+
+    def test_capture_failure_wakes_reader_and_releases_camera(self):
+        camera = Mock()
+        camera.read.side_effect = cv2.error("camera disconnected")
+        capture = cloak.LatestFrameCapture(camera)
+        try:
+            self.assertEqual(capture.read(), (False, None))
+        finally:
+            capture.release()
+        camera.release.assert_called_once()
+
+    def test_countdown_preview_does_not_run_the_effect(self):
+        camera = Mock()
+        camera.read.side_effect = [(True, np.zeros((96, 128, 3), dtype=np.uint8)), (False, None)]
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch("sys.argv", ["cloak"]))
+            stack.enter_context(patch.object(cloak, "open_camera", return_value=camera))
+            detect = stack.enter_context(patch.object(cloak.HSVColorDetector, "detect"))
+            for name in ("namedWindow", "setMouseCallback", "imshow", "destroyAllWindows"):
+                stack.enter_context(patch.object(cloak.cv2, name))
+            stack.enter_context(patch.object(cloak.cv2, "getWindowProperty", return_value=1))
+            stack.enter_context(patch.object(cloak.cv2, "waitKey", return_value=ord("q")))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            self.assertEqual(cloak.main(), 0)
+            detect.assert_not_called()
+        camera.release.assert_called_once()
+
+    def test_cached_region_produces_the_same_matte_and_foreground(self):
+        hsv = np.full((90, 160, 3), (25, 30, 110), dtype=np.uint8)
+        hsv[10:80, 10:110] = (1, 190, 210)
+        frame = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        config = cloak.CloakConfig()
+        detector = cloak.HSVColorDetector()
+        detector.calibrate(hsv, 30, 30, config)
+        confidence = detector.detect(hsv, config)
+        expected = cloak.MaskRefiner.refine(confidence, 1, 2, frame=frame)
+        actual = cloak.MaskRefiner.refine(
+            confidence, 1, 2, frame=frame, region_mask=detector.region_mask, hsv_frame=hsv
+        )
+        for expected_array, actual_array in zip(expected, actual):
+            np.testing.assert_array_equal(actual_array, expected_array)
+
+    def test_default_request_is_720p(self):
+        with patch("sys.argv", ["cloak"]):
+            args = cloak.parse_args()
+        self.assertEqual((args.width, args.height), (1280, 720))
+
+    def test_720p_30fps_camera_is_accepted_and_reported_honestly(self):
+        camera = Mock()
+        camera.read.return_value = (True, np.zeros((720, 1280, 3), dtype=np.uint8))
+        camera.get.return_value = 30.0
+        output = io.StringIO()
+        with patch.object(cloak.cv2, "VideoCapture", return_value=camera):
+            with contextlib.redirect_stdout(output):
+                self.assertIs(cloak.open_camera(0, 1920, 1080), camera)
+        self.assertIn("1280 x 720", output.getvalue())
+        self.assertIn("30 fps", output.getvalue())
+        camera.release.assert_not_called()
+
+    def test_unreadable_modes_fall_back_to_720p_30fps(self):
+        camera = Mock()
+        current = {}
+        requests = []
+
+        def set_property(prop, value):
+            current[prop] = value
+            if prop == cloak.cv2.CAP_PROP_FPS:
+                requests.append((current[cloak.cv2.CAP_PROP_FRAME_WIDTH],
+                                 current[cloak.cv2.CAP_PROP_FRAME_HEIGHT], value))
+            return True
+
+        def read():
+            if requests[-1] == (1280, 720, 30):
+                return True, np.zeros((720, 1280, 3), dtype=np.uint8)
+            return False, None
+
+        camera.set.side_effect = set_property
+        camera.read.side_effect = read
+        camera.get.return_value = 30.0
+        with patch.object(cloak.cv2, "VideoCapture", return_value=camera):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertIs(cloak.open_camera(0, 1920, 1080), camera)
+        self.assertEqual(requests, [(1920, 1080, 60), (1920, 1080, 30),
+                                    (1280, 720, 60), (1280, 720, 30)])
+
+    def test_camera_is_released_if_all_modes_fail(self):
+        camera = Mock()
+        camera.read.return_value = (False, None)
+        with patch.object(cloak.cv2, "VideoCapture", return_value=camera):
+            with self.assertRaises(RuntimeError):
+                cloak.open_camera(0, 1920, 1080)
+        camera.release.assert_called_once()
+
     def test_invalid_arguments_are_rejected_before_camera_access(self):
         for args in (["--camera", "-1"], ["--width", "0"], ["--height", "0"],
                      ["--frames", "0"], ["--countdown", "-1"],

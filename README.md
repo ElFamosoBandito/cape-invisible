@@ -53,6 +53,23 @@ python invisibility_cloak.py --help
 
 ## Fonctionnement
 
+Le lancement privilégie la fluidité en demandant du 720p à 60 FPS. Si le pilote fournit directement un mode
+inférieur compatible, il est conservé. Si aucune image exploitable n’arrive,
+l’application essaie 30 FPS, puis le 720p et le 640 × 480. La résolution des
+images reçues et la cadence déclarée par le pilote sont affichées dans le terminal.
+La cadence affichée à l’écran peut être plus basse selon le coût du traitement.
+La caméra est lue en continu et seule son image la plus récente est traitée pour
+éviter d’accumuler du retard. Le masque de sélection est réutilisé au sein de
+chaque image, puis recalculé pour l’image suivante.
+
+Pour mesurer les FPS traités et l’âge de l’image depuis sa réception :
+
+```bash
+python invisibility_cloak.py --stats
+```
+
+Cet âge inclut le traitement Python, mais pas le délai interne du capteur ou du pilote.
+
 Le fond est calculé par médiane de plusieurs images. La pipette sélectionne une
 région de tissu et apprend ses rapports de couleur, avec une tolérance aux plis,
 aux ombres et aux arrondis HSV. Les zones de couleur compatible sont reliées aux

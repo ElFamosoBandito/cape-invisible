@@ -18,6 +18,7 @@ import math
 import platform
 import sys
 import time
+import threading
 from dataclasses import dataclass
 from typing import Literal
 
@@ -39,6 +40,67 @@ PRESET_DEFAULTS: dict[PresetName, dict[str, int]] = {
     "Vert": {"hue": 60, "hue_tolerance": 18, "sat_min": 95, "val_min": 50},
     "Bleu": {"hue": 112, "hue_tolerance": 16, "sat_min": 110, "val_min": 50},
 }
+
+
+class LatestFrameCapture:
+    """Keep one fresh camera frame instead of queuing frames behind processing."""
+
+    def __init__(self, capture: cv2.VideoCapture) -> None:
+        self._capture = capture
+        self._condition = threading.Condition()
+        self._stop = threading.Event()
+        self._frame: np.ndarray | None = None
+        self._sequence = 0
+        self._consumed = 0
+        self._closed = False
+        self._received_at = 0.0
+        self.frame_received_at = 0.0
+        self._thread = threading.Thread(target=self._receive, name="camera-reader", daemon=True)
+        try:
+            self._thread.start()
+        except BaseException:
+            capture.release()
+            raise
+
+    def _receive(self) -> None:
+        try:
+            while not self._stop.is_set():
+                ok, frame = self._capture.read()
+                if not ok or frame is None:
+                    break
+                with self._condition:
+                    self._frame = frame
+                    self._received_at = time.perf_counter()
+                    self._sequence += 1
+                    self._condition.notify_all()
+        except cv2.error:
+            pass
+        finally:
+            try:
+                self._capture.release()
+            except cv2.error:
+                pass
+            with self._condition:
+                self._closed = True
+                self._condition.notify_all()
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        with self._condition:
+            self._condition.wait_for(
+                lambda: self._sequence > self._consumed or self._closed or self._stop.is_set(),
+                timeout=2.0,
+            )
+            if self._sequence <= self._consumed or self._stop.is_set():
+                return False, None
+            self._consumed = self._sequence
+            self.frame_received_at = self._received_at
+            return True, self._frame
+
+    def release(self) -> None:
+        self._stop.set()
+        with self._condition:
+            self._condition.notify_all()
+        self._thread.join(timeout=2.0)
 
 
 @dataclass
@@ -114,9 +176,11 @@ class HSVColorDetector:
         self._selected_point: tuple[int, int] | None = None
         self._previous_region: np.ndarray | None = None
         self._settings: tuple | None = None
+        self.region_mask: np.ndarray | None = None
 
     def detect(self, hsv_frame: np.ndarray, config: CloakConfig) -> np.ndarray:
         """Return continuous key confidence, including partially mixed edge pixels."""
+        self.region_mask = None
         center = (
             config.pipette_hue if config.use_pipette
             else PRESET_DEFAULTS[config.preset]["hue"]
@@ -178,7 +242,9 @@ class HSVColorDetector:
         count, labels, stats, _ = cv2.connectedComponentsWithStats(
             (confidence > 0.05).astype(np.uint8), connectivity=8
         )
-        seeds = np.bincount(labels[confidence >= 0.95], minlength=count)
+        float_labels = labels.astype(np.float32)
+        seeds = cv2.calcHist([float_labels], [0], cv2.compare(confidence, 0.95, cv2.CMP_GE),
+                             [count], [0, count]).ravel()
         valid = (seeds >= 3) & (stats[:, cv2.CC_STAT_AREA] >= 9)
         valid[0] = False
         keep = np.zeros(count, dtype=bool)
@@ -193,7 +259,7 @@ class HSVColorDetector:
             kernel = cv2.getStructuringElement(cv2.MORPH_RECT,
                                              (2 * motion_radius + 1, 2 * motion_radius + 1))
             neighborhood = cv2.dilate(self._previous_region, kernel)
-            overlap = np.bincount(labels[neighborhood > 0], minlength=count)
+            overlap = cv2.calcHist([float_labels], [0], neighborhood, [count], [0, count]).ravel()
             keep = valid & (overlap >= max(3, previous_area * 0.001))
             if not np.any(keep):
                 # Reacquire a displaced fabric, not a tiny red lip or speck.
@@ -201,9 +267,13 @@ class HSVColorDetector:
                 if possible.size:
                     keep[possible[np.argmax(stats[possible, cv2.CC_STAT_AREA])]] = True
         selected = keep[labels]
-        if np.any(selected):
-            self._previous_region = selected.astype(np.uint8)
-        return np.where(selected, confidence, 0.0).astype(np.float32)
+        selected_mask = selected.astype(np.uint8)
+        self.region_mask = selected_mask
+        if cv2.countNonZero(selected_mask):
+            self._previous_region = selected_mask
+        result = np.zeros_like(confidence)
+        cv2.copyTo(confidence, selected_mask, result)
+        return result
 
     @staticmethod
     def sample_pipette(
@@ -278,6 +348,23 @@ class HSVColorDetector:
         self._settings = None
 
 
+def _mask_indices(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Find row/column coordinates with OpenCV's native image scan."""
+    points = cv2.findNonZero(mask.astype(np.uint8, copy=False))
+    if points is None:
+        empty = np.empty(0, dtype=np.intp)
+        return empty, empty
+    points = points.reshape(-1, 2)
+    return points[:, 1], points[:, 0]
+
+
+def _alpha_transition(alpha: np.ndarray) -> np.ndarray:
+    """Select strictly fractional float32 alpha values in one native pass."""
+    low = float(np.nextafter(np.float32(0), np.float32(1)))
+    high = float(np.nextafter(np.float32(1), np.float32(0)))
+    return cv2.inRange(alpha, low, high)
+
+
 class MaskRefiner:
     """Clean the fabric mask, remove edge spill and feather the alpha."""
 
@@ -289,6 +376,8 @@ class MaskRefiner:
         expansion: int = 1,
         *,
         frame: np.ndarray,
+        region_mask: np.ndarray | None = None,
+        hsv_frame: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return soft fabric coverage and its clean foreground for compositing.
 
@@ -296,16 +385,20 @@ class MaskRefiner:
         Local color samples remove fabric contamination before the final
         Gaussian feather. Returns (soft_alpha, clean_foreground).
         """
-        confidence = np.clip(confidence, 0.0, 1.0).astype(np.float32)
-        # Hysteresis: recover the entire compatible fabric region, including
-        # folds and highlights, provided it connects to confident color samples.
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(
-            (confidence > 0.05).astype(np.uint8), connectivity=8
-        )
-        seeds = np.bincount(labels[confidence >= 0.95], minlength=count)
-        keep = (seeds >= 3) & (stats[:, cv2.CC_STAT_AREA] >= max(1, (2 * cleanup + 1) ** 2))
-        keep[0] = False
-        core = keep[labels].astype(np.uint8)
+        if region_mask is None:
+            confidence = np.clip(confidence, 0.0, 1.0).astype(np.float32)
+            # Hysteresis: recover the entire compatible fabric region, including
+            # folds and highlights, provided it connects to confident color samples.
+            count, labels, stats, _ = cv2.connectedComponentsWithStats(
+                (confidence > 0.05).astype(np.uint8), connectivity=8
+            )
+            seeds = np.bincount(labels[confidence >= 0.95], minlength=count)
+            keep = (seeds >= 3) & (stats[:, cv2.CC_STAT_AREA] >= max(1, (2 * cleanup + 1) ** 2))
+            keep[0] = False
+            core = keep[labels].astype(np.uint8)
+        else:
+            # The detector already validated connectivity and strong seeds.
+            core = region_mask
         if cleanup > 0:
             size = 2 * cleanup + 1
             kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
@@ -331,10 +424,10 @@ class MaskRefiner:
         interior = cv2.erode(core, border_kernel)
         unknown = (support > 0) & (interior == 0)
         kernel = np.ones((3, 3), dtype=np.uint8)
-        key_seeds = cv2.erode(core, kernel).astype(np.float32)
+        key_seeds = cv2.erode(core, kernel)
         # Exclude red-contaminated pixels from foreground color samples even
         # when they are too diluted to belong to the fabric mask themselves.
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV) if hsv_frame is None else hsv_frame
         histogram = cv2.calcHist([hsv], [0], core, [180], [0, 180]).ravel()
         center = int(np.argmax(histogram))
         hue = np.arange(256, dtype=np.float32) % 180
@@ -365,23 +458,24 @@ class MaskRefiner:
         sampling_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * margin + 1, 2 * margin + 1))
         different_chroma &= cv2.dilate(core, sampling_kernel) == 0
         foreground_candidates = ((~contaminated) | different_chroma) & (core == 0)
-        foreground_seeds = cv2.erode(foreground_candidates.astype(np.uint8), kernel).astype(np.float32)
+        foreground_seeds = cv2.erode(foreground_candidates.astype(np.uint8), kernel)
         radius = max(3, 2 * (feather + expansion))
         # Nearest verified colors follow illumination along the contour. A box
         # average can mix skin, dark wood and hair into a fictitious foreground.
         key_distance, key_labels = cv2.distanceTransformWithLabels(
-            (1 - key_seeds).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
+            (1 - key_seeds), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
         )
         foreground_distance, foreground_labels = cv2.distanceTransformWithLabels(
-            (1 - foreground_seeds).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
+            (1 - foreground_seeds), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
         )
-        edge = np.nonzero(unknown & (key_distance <= radius) & (foreground_distance <= radius))
+        edge = _mask_indices(unknown & (key_distance <= radius) & (foreground_distance <= radius))
         samples = colors[edge].astype(np.float32)
-        key_pixels = np.flatnonzero(key_seeds)
-        foreground_pixels = np.flatnonzero(foreground_seeds)
-        flat_colors = colors.reshape(-1, 3)
-        local_key = flat_colors[key_pixels[key_labels[edge] - 1]].astype(np.float32)
-        local_foreground = flat_colors[foreground_pixels[foreground_labels[edge] - 1]].astype(np.float32)
+        key_rows, key_columns = _mask_indices(key_seeds)
+        foreground_rows, foreground_columns = _mask_indices(foreground_seeds)
+        key_indices = key_labels[edge] - 1
+        foreground_indices = foreground_labels[edge] - 1
+        local_key = colors[key_rows[key_indices], key_columns[key_indices]].astype(np.float32)
+        local_foreground = colors[foreground_rows[foreground_indices], foreground_columns[foreground_indices]].astype(np.float32)
         direction = local_key - local_foreground
         separation = np.sum(direction * direction, axis=1)
         projected = np.sum((samples - local_foreground) * direction, axis=1)
@@ -408,19 +502,22 @@ class MaskRefiner:
         )
         coverage = np.where(fabric_edge, 1.0, coverage)
         reliable |= fabric_edge
+        coverage[coverage < 0.01] = 0.0
+        coverage[coverage > 0.99] = 1.0
         alpha[edge] = np.where(reliable, coverage, alpha[edge])
-        alpha[alpha < 0.01] = 0.0
-        alpha[alpha > 0.99] = 1.0
         size = 2 * feather + 1
-        soft_alpha = np.clip(cv2.GaussianBlur(alpha, (size, size), 0), 0.0, 1.0)
-        soft_edge = np.nonzero((soft_alpha > 0.0) & (soft_alpha < 1.0))
+        soft_alpha = cv2.GaussianBlur(alpha, (size, size), 0)
+        # Gaussian weights are nonnegative; only roundoff above 1 needs clipping.
+        cv2.threshold(soft_alpha, 1.0, 1.0, cv2.THRESH_TRUNC, dst=soft_alpha)
+        soft_edge = _mask_indices(_alpha_transition(soft_alpha))
         # Extend verified foreground colors into the transition instead of
         # subtracting the key and dividing by a nearly zero foreground alpha.
         # Every reconstructed edge color is an observed camera color, so the
         # operation cannot manufacture negative RGB values that clip to black.
         foreground = frame.astype(np.float32)
-        if foreground_pixels.size:
-            nearest = frame.reshape(-1, 3)[foreground_pixels[foreground_labels[soft_edge] - 1]]
+        if foreground_rows.size:
+            nearest_indices = foreground_labels[soft_edge] - 1
+            nearest = frame[foreground_rows[nearest_indices], foreground_columns[nearest_indices]]
             has_key = alpha[soft_edge] > 0.01
             foreground[soft_edge] = np.where(has_key[:, None], nearest, foreground[soft_edge])
 
@@ -428,7 +525,7 @@ class MaskRefiner:
         # rejected entirely. Blurring alpha doesn't remove that residual color.
         # Match only excess key-channel chroma to verified foreground neighbors,
         # including a two-pixel strip just outside the alpha transition.
-        if foreground_pixels.size:
+        if foreground_rows.size:
             fringe_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
             fringe = (
                 (cv2.dilate(core, fringe_kernel) > 0)
@@ -436,8 +533,9 @@ class MaskRefiner:
                 & (cv2.LUT(hsv[:, :, 0], distance) <= 10)
                 & (foreground_distance <= max(8, 3 * radius))
             )
-            pixels = np.nonzero(fringe)
-            reference = frame.reshape(-1, 3)[foreground_pixels[foreground_labels[pixels] - 1]].astype(np.float32)
+            pixels = _mask_indices(fringe)
+            reference_indices = foreground_labels[pixels] - 1
+            reference = frame[foreground_rows[reference_indices], foreground_columns[reference_indices]].astype(np.float32)
             corrected = foreground[pixels].copy()
             other_axes = [channel for channel in range(3) if channel != key_axis]
             neutral = corrected[:, other_axes].sum(axis=1)
@@ -463,10 +561,10 @@ class CloakCompositor:
     ) -> np.ndarray:
         output = (
             frame.copy() if foreground is None
-            else np.clip(np.rint(foreground), 0, 255).astype(np.uint8)
+            else cv2.add(foreground, 0, dtype=cv2.CV_8U)
         )
         cv2.copyTo(background, (mask_float >= 1.0).astype(np.uint8), output)
-        edge = np.nonzero((mask_float > 0.0) & (mask_float < 1.0))
+        edge = _mask_indices(_alpha_transition(mask_float))
         alpha = mask_float[edge][:, None]
         live = frame[edge].astype(np.float32)
         backdrop = background[edge].astype(np.float32)
@@ -638,14 +736,34 @@ def open_camera(camera_index: int, width: int, height: int) -> cv2.VideoCapture:
             "ou essaie un autre index (--camera 1)."
         )
 
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-    cap.set(cv2.CAP_PROP_FPS, 60)
-
-    # Warm up auto-exposure for a few frames
-    for _ in range(5):
-        cap.read()
-    return cap
+    sizes = [(width, height)]
+    sizes.extend(size for size in ((1280, 720), (640, 480))
+                 if size != (width, height) and size[0] <= width and size[1] <= height)
+    try:
+        for requested_width, requested_height in sizes:
+            for requested_fps in (60, 30):
+                try:
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, requested_width)
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, requested_height)
+                    cap.set(cv2.CAP_PROP_FPS, requested_fps)
+                    frame = None
+                    # Let the driver negotiate its real mode and flush stale frames.
+                    for _ in range(5):
+                        ok, frame = cap.read()
+                    if (not ok or frame is None or frame.ndim != 3 or frame.shape[2] != 3
+                            or frame.shape[1] < 3 or frame.shape[0] < 1):
+                        continue
+                    actual_height, actual_width = frame.shape[:2]
+                    rate = cap.get(cv2.CAP_PROP_FPS)
+                    rate_text = f"{rate:g} fps declares" if math.isfinite(rate) and rate > 0 else "cadence non declaree"
+                    print(f"Camera : {actual_width} x {actual_height} | {rate_text}")
+                    return cap
+                except cv2.error:
+                    continue
+        raise RuntimeError("La camera ne fournit pas d'images exploitables, meme en mode de repli.")
+    except BaseException:
+        cap.release()
+        raise
 
 
 def parse_args() -> argparse.Namespace:
@@ -683,6 +801,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Desactive l'effet miroir horizontal",
     )
+    parser.add_argument("--stats", action="store_true", help="Afficher les FPS traites et l'age des images dans le terminal")
     args = parser.parse_args()
     if args.camera < 0:
         parser.error("--camera doit etre positif ou nul")
@@ -721,7 +840,7 @@ def main() -> int:
     args = parse_args()
 
     try:
-        cap = open_camera(args.camera, args.width, args.height)
+        cap = LatestFrameCapture(open_camera(args.camera, args.width, args.height))
     except RuntimeError as exc:
         print(f"Erreur : {exc}", file=sys.stderr)
         return 1
@@ -772,6 +891,8 @@ def main() -> int:
         cv2.namedWindow(MAIN_WINDOW, cv2.WINDOW_NORMAL)
         cv2.setMouseCallback(MAIN_WINDOW, on_mouse)
         bg_capture.start()
+        stats_start = time.perf_counter()
+        stats_frames = 0
 
         while True:
             ok, frame = cap.read()
@@ -790,29 +911,25 @@ def main() -> int:
             # Stage 2: HSV conversion and color mask
             hsv_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
             last_hsv_frame = hsv_frame
-            raw_mask = detector.detect(hsv_frame, config)
-
-            # Stage 3: Morphological cleanup, edge color correction and Gaussian feather
-            mask_float, foreground = refiner.refine(
-                raw_mask, config.cleanup, config.feather, config.expansion, frame=frame
-            )
-
-            # Stage 4: Alpha blending compositing
-            if bg_capture.background is not None and not capturing:
-                cloaked = compositor.blend(frame, bg_capture.background, mask_float, foreground)
-            else:
-                cloaked = frame.copy()
-
             mode = MODE_ORDER[mode_idx]
-            if mode == "Cloak":
-                display = cloaked
-            elif mode == "Mask":
-                mask_u8 = np.clip(mask_float * 255.0, 0, 255).astype(np.uint8)
-                display = cv2.cvtColor(mask_u8, cv2.COLOR_GRAY2BGR)
-            elif mode == "HSV":
+            if mode == "HSV":
                 display = render_hsv_columns(hsv_frame)
+            elif (capturing or bg_capture.background is None) and mode in ("Cloak", "Split"):
+                # During the countdown there is no effect to compute yet.
+                display = frame.copy()
             else:
-                display = render_split_view(frame, cloaked)
+                raw_mask = detector.detect(hsv_frame, config)
+                mask_float, foreground = refiner.refine(
+                    raw_mask, config.cleanup, config.feather, config.expansion, frame=frame,
+                    region_mask=detector.region_mask if config.cleanup <= 1 else None,
+                    hsv_frame=hsv_frame,
+                )
+                if mode == "Mask":
+                    mask_u8 = np.clip(mask_float * 255.0, 0, 255).astype(np.uint8)
+                    display = cv2.cvtColor(mask_u8, cv2.COLOR_GRAY2BGR)
+                else:
+                    cloaked = compositor.blend(frame, bg_capture.background, mask_float, foreground)
+                    display = cloaked if mode == "Cloak" else render_split_view(frame, cloaked)
 
             if capture_msg:
                 draw_capture_prompt(display, capture_msg, capture_progress)
@@ -820,6 +937,17 @@ def main() -> int:
                 draw_transient_notice(display, notice[0])
 
             cv2.imshow(MAIN_WINDOW, display)
+            if args.stats:
+                now = time.perf_counter()
+                if capturing:
+                    stats_start, stats_frames = now, 0
+                else:
+                    stats_frames += 1
+                    if now - stats_start >= 2.0:
+                        fps = stats_frames / (now - stats_start)
+                        age = (now - cap.frame_received_at) * 1000.0
+                        print(f"Video : {fps:.1f} fps | age depuis reception : {age:.0f} ms")
+                        stats_start, stats_frames = now, 0
 
             # Exit cleanly if the window was closed via the OS titlebar button
             if cv2.getWindowProperty(MAIN_WINDOW, cv2.WND_PROP_VISIBLE) < 1:
