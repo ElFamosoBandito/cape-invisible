@@ -65,6 +65,8 @@ elliptique. Les couleurs voisines permettent de retirer les résidus de tissu su
 les bords, puis un flou gaussien adoucit le masque alpha. La fusion utilise
 `premier_plan_nettoyé * (1 - alpha) + fond * alpha`. Le nettoyage des couleurs
 évite de réintroduire du rouge lorsque le flou rend le bord partiellement transparent.
+Une correction chromatique limitée à deux pixels autour du contour atténue les
+liserés résiduels, y compris juste à l’extérieur du masque alpha.
 
 ## Dépannage
 

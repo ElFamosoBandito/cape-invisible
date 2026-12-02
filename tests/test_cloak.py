@@ -72,6 +72,20 @@ class ImageProcessingTests(unittest.TestCase):
             self.assertLess(float(np.max(output[25, 45:50, 2])), 150)
         self.assertGreater(widths[1], widths[0])
 
+    def test_red_spill_outside_detected_mask_does_not_leave_an_outline(self):
+        frame = np.full((40, 100, 3), (60, 75, 90), dtype=np.uint8)
+        frame[:, :40] = (20, 20, 200)
+        # Camera color bleed adds red without mixing all three channels along
+        # a perfect foreground/fabric line. It lies outside the detected mask.
+        frame[:, 40:42] = (60, 75, 145)
+        confidence = np.zeros((40, 100), dtype=np.float32)
+        confidence[:, :40] = 1
+        alpha, foreground = cloak.MaskRefiner.refine(confidence, 1, 2, frame=frame)
+        background = np.full_like(frame, (100, 110, 100))
+        output = cloak.CloakCompositor.blend(frame, background, alpha, foreground)
+        self.assertLessEqual(int(np.max(output[:, 40:42, 2])), 105)
+        np.testing.assert_array_equal(output[:, 48:], frame[:, 48:])
+
     def test_alpha_blending_preserves_endpoints_and_midpoint(self):
         frame = np.full((1, 3, 3), 100, dtype=np.uint8)
         background = np.full_like(frame, 200)

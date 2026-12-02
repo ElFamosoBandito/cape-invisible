@@ -405,6 +405,33 @@ class MaskRefiner:
             clean = np.where(original_alpha >= 0.95, live, clean)
         foreground = frame.astype(np.float32)
         foreground[soft_edge] = np.clip(clean, 0, 255)
+
+        # A camera can bleed the key channel into pixels that the alpha model
+        # rejected entirely. Blurring alpha doesn't remove that residual color.
+        # Match only excess key-channel chroma to verified foreground neighbors,
+        # including a two-pixel strip just outside the alpha transition.
+        if foreground_pixels.size:
+            fringe_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            fringe = (
+                (cv2.dilate(core, fringe_kernel) > 0)
+                & (cv2.erode(core, fringe_kernel) == 0)
+                & (cv2.LUT(hsv[:, :, 0], distance) <= 10)
+                & (foreground_distance <= max(8, 3 * radius))
+            )
+            pixels = np.nonzero(fringe)
+            reference = frame.reshape(-1, 3)[foreground_pixels[foreground_labels[pixels] - 1]].astype(np.float32)
+            corrected = foreground[pixels].copy()
+            key_axis = int(np.argmax(cv2.cvtColor(
+                np.array([[[center, 255, 255]]], dtype=np.uint8), cv2.COLOR_HSV2BGR
+            )[0, 0]))
+            other_axes = [channel for channel in range(3) if channel != key_axis]
+            neutral = corrected[:, other_axes].sum(axis=1)
+            reference_neutral = reference[:, other_axes].sum(axis=1)
+            expected_key = reference[:, key_axis] * neutral / np.maximum(reference_neutral, 1.0)
+            # Preserve the non-key channels and their texture; suppress only
+            # the chromatic excess responsible for a red/green/blue outline.
+            corrected[:, key_axis] = np.minimum(corrected[:, key_axis], expected_key)
+            foreground[pixels] = corrected
         return soft_alpha, foreground
 
 
@@ -418,7 +445,10 @@ class CloakCompositor:
         mask_float: np.ndarray,
         foreground: np.ndarray | None = None,
     ) -> np.ndarray:
-        output = frame.copy()
+        output = (
+            frame.copy() if foreground is None
+            else np.clip(np.rint(foreground), 0, 255).astype(np.uint8)
+        )
         cv2.copyTo(background, (mask_float >= 1.0).astype(np.uint8), output)
         edge = np.nonzero((mask_float > 0.0) & (mask_float < 1.0))
         alpha = mask_float[edge][:, None]
