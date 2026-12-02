@@ -53,14 +53,16 @@ python invisibility_cloak.py --help
 
 ## Fonctionnement
 
-Le fond est calculé par médiane de plusieurs images. La détection HSV identifie
-les zones dont la couleur correspond fortement au tissu. Les correspondances
-faibles sont ignorées ailleurs dans l’image pour limiter les taches sur la peau.
-La pipette adapte la tolérance de teinte et de saturation à l’échantillon prélevé.
-Au bord des zones confirmées, les couleurs du tissu et
-du premier plan sont estimées localement pour calculer leur proportion dans
-chaque pixel. La fusion retire la contribution colorée du tissu avant d’ajouter
-le fond : cela réduit les liserés sans élargir le masque sur les doigts.
+Le fond est calculé par médiane de plusieurs images. La pipette sélectionne une
+région de tissu et apprend ses rapports de couleur, avec une tolérance aux plis,
+aux ombres et aux arrondis HSV. Les zones de couleur compatible sont reliées aux
+zones détectées avec certitude, puis suivies d’une image à l’autre. Cela évite de
+traiter chaque nuance du tissu comme une couleur différente ou de sélectionner
+une tache rouge isolée sur le visage.
+
+L’intérieur du tissu reste entièrement remplacé. Seule une bande autour du
+contour fait l’objet d’un calcul de transparence à partir des couleurs voisines.
+La fusion retire la contribution colorée du tissu avant d’ajouter le fond.
 
 ## Dépannage
 

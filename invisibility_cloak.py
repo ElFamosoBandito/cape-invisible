@@ -48,6 +48,9 @@ class CloakConfig:
     preset: PresetName = "Rouge"
     use_pipette: bool = False
     pipette_hue: int = 0
+    pipette_ratios: tuple[float, float, float] | None = None
+    pipette_axis: int = 2
+    pipette_chroma_floor: float = 0.0
     hue_tolerance: int = 10
     sat_min: int = 120
     val_min: int = 50
@@ -107,6 +110,11 @@ class BackgroundCapture:
 class HSVColorDetector:
     """Stage 2: Soft HSV confidence with circular hue wrap-around and mouse pipette."""
 
+    def __init__(self) -> None:
+        self._selected_point: tuple[int, int] | None = None
+        self._previous_region: np.ndarray | None = None
+        self._settings: tuple | None = None
+
     def detect(self, hsv_frame: np.ndarray, config: CloakConfig) -> np.ndarray:
         """Return continuous key confidence, including partially mixed edge pixels."""
         center = (
@@ -131,7 +139,71 @@ class HSVColorDetector:
         sat_score = ramp(levels, max(-1.0, sat_min - 15.0), min(256.0, sat_min + 5.0))
         val_score = ramp(levels, max(-1.0, val_min - 10.0), min(256.0, val_min + 5.0))
         h, s, v = cv2.split(hsv_frame)
-        return cv2.LUT(h, hue_score) * cv2.LUT(s, sat_score) * cv2.LUT(v, val_score)
+        confidence = cv2.LUT(h, hue_score) * cv2.LUT(s, sat_score) * cv2.LUT(v, val_score)
+
+        # Ratios to the key channel are independent of exposure. In particular,
+        # red skin contains much more green than saturated red fabric does.
+        channels = cv2.split(cv2.cvtColor(hsv_frame, cv2.COLOR_HSV2BGR))
+        axis = config.pipette_axis if config.use_pipette else {"Rouge": 2, "Vert": 1, "Bleu": 0}[config.preset]
+        denominator = cv2.max(channels[axis], 1)
+        levels_ratio = levels / 255.0
+        limits = config.pipette_ratios if config.use_pipette else None
+        for channel in range(3):
+            if channel == axis:
+                continue
+            limit = limits[channel] if limits is not None else (0.50 if axis == 2 else 0.60)
+            ratio = cv2.divide(channels[channel], denominator, scale=255)
+            confidence *= cv2.LUT(ratio, 1.0 - ramp(levels_ratio, limit, limit + 0.06))
+
+        if config.use_pipette and config.pipette_chroma_floor > 0:
+            other_channels = [channel for channel in range(3) if channel != axis]
+            excess = cv2.subtract(channels[axis], cv2.max(channels[other_channels[0]], channels[other_channels[1]]))
+            confidence *= cv2.LUT(excess, ramp(levels, config.pipette_chroma_floor, config.pipette_chroma_floor + 10.0))
+        if not config.use_pipette or self._selected_point is None:
+            return confidence
+        return self._select_region(confidence, config)
+
+    def _select_region(self, confidence: np.ndarray, config: CloakConfig) -> np.ndarray:
+        """Follow the clicked color region using current-frame connectivity.
+
+        Previous pixels only select regions: they are never copied into the
+        current mask, so moving fingers cannot leave a temporal alpha trail.
+        """
+        settings = (config.pipette_hue, config.hue_tolerance, config.sat_min,
+                    config.val_min, config.pipette_ratios, config.pipette_chroma_floor, confidence.shape)
+        if settings != self._settings:
+            if self._previous_region is not None and self._previous_region.shape != confidence.shape:
+                self._previous_region = None
+            self._settings = settings
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(
+            (confidence > 0.05).astype(np.uint8), connectivity=8
+        )
+        seeds = np.bincount(labels[confidence >= 0.95], minlength=count)
+        valid = (seeds >= 3) & (stats[:, cv2.CC_STAT_AREA] >= 9)
+        valid[0] = False
+        keep = np.zeros(count, dtype=bool)
+        if self._previous_region is None:
+            x, y = self._selected_point
+            label = labels[min(y, labels.shape[0] - 1), min(x, labels.shape[1] - 1)]
+            if valid[label]:
+                keep[label] = True
+        else:
+            previous_area = int(np.count_nonzero(self._previous_region))
+            motion_radius = max(8, round(min(confidence.shape) * 0.04))
+            kernel = cv2.getStructuringElement(cv2.MORPH_RECT,
+                                             (2 * motion_radius + 1, 2 * motion_radius + 1))
+            neighborhood = cv2.dilate(self._previous_region, kernel)
+            overlap = np.bincount(labels[neighborhood > 0], minlength=count)
+            keep = valid & (overlap >= max(3, previous_area * 0.001))
+            if not np.any(keep):
+                # Reacquire a displaced fabric, not a tiny red lip or speck.
+                possible = np.flatnonzero(valid & (stats[:, cv2.CC_STAT_AREA] >= previous_area * 0.25))
+                if possible.size:
+                    keep[possible[np.argmax(stats[possible, cv2.CC_STAT_AREA])]] = True
+        selected = keep[labels]
+        if np.any(selected):
+            self._previous_region = selected.astype(np.uint8)
+        return np.where(selected, confidence, 0.0).astype(np.float32)
 
     @staticmethod
     def sample_pipette(
@@ -151,23 +223,59 @@ class HSVColorDetector:
 
         med_s = int(np.median(patch[:, :, 1]))
         med_v = int(np.median(patch[:, :, 2]))
-        suggested_s = int(np.clip(med_s - 30, 60, 225))
-        suggested_v = int(np.clip(med_v - 75, 25, 200))
+        suggested_s = int(np.clip(med_s * 0.55, 60, 140))
+        suggested_v = int(np.clip(med_v * 0.10, 10, 25))
         return center_hue, suggested_s, suggested_v
 
     def calibrate(
         self, hsv_frame: np.ndarray, x: int, y: int, config: CloakConfig
     ) -> None:
-        """Use the sampled fabric's hue spread instead of a broad red preset."""
+        """Learn chromatic ratios and select the connected fabric at the click."""
         hue, saturation, value = self.sample_pipette(hsv_frame, x, y)
         patch = hsv_frame[max(0, y - 4):y + 5, max(0, x - 4):x + 5]
         distance = np.abs(patch[:, :, 0].astype(np.float32) - hue)
         distance = np.minimum(distance, 180.0 - distance)
         config.use_pipette = True
         config.pipette_hue = hue
-        config.hue_tolerance = int(np.clip(np.percentile(distance, 90) + 2, 3, 8))
+        # A uniform 9x9 sample cannot describe all folds or HSV rounding noise.
+        config.hue_tolerance = int(np.clip(np.percentile(distance, 90) + 4, 6, 20))
         config.sat_min = saturation
         config.val_min = value
+        colors = cv2.cvtColor(patch, cv2.COLOR_HSV2BGR).astype(np.float32)
+        median = np.median(colors.reshape(-1, 3), axis=0)
+        axis = int(np.argmax(median))
+        ratios = median / max(float(median[axis]), 1.0)
+        config.pipette_axis = axis
+        config.pipette_ratios = tuple(
+            1.0 if channel == axis else float(np.clip(r + 0.10, 0.35, 0.70))
+            for channel, r in enumerate(ratios)
+        )
+        # Learn exposure and chroma from the connected fabric, not just the
+        # clicked highlight. A robust median ignores the dark red hair/wood
+        # that can initially touch the fabric's loose color candidate region.
+        self._selected_point = None
+        self._previous_region = None
+        config.pipette_chroma_floor = 0.0
+        initial = self.detect(hsv_frame, config)
+        _, labels = cv2.connectedComponents((initial > 0.05).astype(np.uint8), connectivity=8)
+        label = labels[y, x]
+        if label:
+            region = cv2.cvtColor(hsv_frame, cv2.COLOR_HSV2BGR)[labels == label].astype(np.float32)
+            if len(region) >= 9:
+                others = [channel for channel in range(3) if channel != axis]
+                excess = region[:, axis] - np.maximum(region[:, others[0]], region[:, others[1]])
+                config.pipette_chroma_floor = max(5.0, float(np.median(excess)) * 0.55)
+                bright = region[excess > config.pipette_chroma_floor + 10.0]
+                if len(bright) >= 9:
+                    ratios = bright / np.maximum(bright[:, axis, None], 1.0)
+                    upper = np.percentile(ratios, 90, axis=0) + 0.04
+                    config.pipette_ratios = tuple(
+                        1.0 if channel == axis else float(np.clip(r, 0.34, 0.70))
+                        for channel, r in enumerate(upper)
+                    )
+        self._selected_point = (x, y)
+        self._previous_region = None
+        self._settings = None
 
 
 class MaskRefiner:
@@ -189,65 +297,62 @@ class MaskRefiner:
         fingers. Feather controls the sampling radius, not a blur across skin.
         """
         confidence = np.clip(confidence, 0.0, 1.0).astype(np.float32)
-        core = (confidence >= 0.95).astype(np.uint8)
-        if cleanup > 0:
-            # Keep regions with a genuine fabric interior, not large clouds of
-            # weak red matches on skin. Never use partial confidence as a seed.
-            count, labels, stats, _ = cv2.connectedComponentsWithStats(core, connectivity=8)
-            keep = np.zeros(count, dtype=np.uint8)
-            keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= (2 * cleanup + 1) ** 2
-            core = keep[labels]
+        # Hysteresis: recover the entire compatible fabric region, including
+        # folds and highlights, provided it connects to confident color samples.
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(
+            (confidence > 0.05).astype(np.uint8), connectivity=8
+        )
+        seeds = np.bincount(labels[confidence >= 0.95], minlength=count)
+        keep = (seeds >= 3) & (stats[:, cv2.CC_STAT_AREA] >= max(1, (2 * cleanup + 1) ** 2))
+        keep[0] = False
+        core = keep[labels].astype(np.uint8)
 
-        colors = frame.astype(np.float32)
+        colors = frame.copy()
         alpha = core.astype(np.float32)
         if feather <= 0 or not np.any(core):
             return alpha, colors
 
-        # A weak match can only be removed right next to verified fabric.
-        # In particular, distant face/hand pixels must remain bit-for-bit intact.
-        border_radius = min(12, max(1, feather + expansion))
+        # Freeze the fabric interior. Color unmixing is only valid at its
+        # physical boundary, not in every textured fold near a color outlier.
+        border_radius = min(4, max(1, feather // 2 + expansion))
         border_kernel = cv2.getStructuringElement(
             cv2.MORPH_ELLIPSE, (2 * border_radius + 1, 2 * border_radius + 1)
         )
-        support = cv2.dilate(core, border_kernel)
+        outer_radius = min(12, max(3, feather + expansion))
+        outer_kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (2 * outer_radius + 1, 2 * outer_radius + 1)
+        )
+        support = cv2.dilate(core, outer_kernel)
+        interior = cv2.erode(core, border_kernel)
+        unknown = (support > 0) & (interior == 0)
         kernel = np.ones((3, 3), dtype=np.uint8)
         key_seeds = cv2.erode(core, kernel).astype(np.float32)
-        # Build a wider color-only trimap for edge sampling. These weak
-        # candidates may exclude contaminated foreground samples, but can never
-        # create a disappearing region on their own.
+        # Exclude red-contaminated pixels from foreground color samples even
+        # when they are too diluted to belong to the fabric mask themselves.
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
         histogram = cv2.calcHist([hsv], [0], core, [180], [0, 180]).ravel()
         center = int(np.argmax(histogram))
-        hues = np.arange(256, dtype=np.float32) % 180
-        hue_distance = np.abs(hues - center)
-        hue_distance = np.minimum(hue_distance, 180 - hue_distance)
-        order = np.argsort(hue_distance[:180])
-        quantile = np.searchsorted(np.cumsum(histogram[order]), histogram.sum() * 0.95)
-        spread = hue_distance[order[min(int(quantile), 179)]]
-        hue_range = min(16, max(6, int(spread) + 4))
-        candidate = (
-            (cv2.LUT(hsv[:, :, 0], hue_distance) <= hue_range)
-            & (hsv[:, :, 1] >= 25) & (hsv[:, :, 2] >= 10)
-        )
-        foreground_seeds = cv2.erode((~candidate).astype(np.uint8), kernel).astype(np.float32)
+        hue = np.arange(256, dtype=np.float32) % 180
+        distance = np.abs(hue - center)
+        distance = np.minimum(distance, 180.0 - distance)
+        contaminated = (cv2.LUT(hsv[:, :, 0], distance) <= 6) & (hsv[:, :, 1] >= 25)
+        foreground_seeds = cv2.erode((~contaminated).astype(np.uint8), kernel).astype(np.float32)
         radius = max(3, 2 * (feather + expansion))
-        size = (2 * radius + 1, 2 * radius + 1)
-
-        def local_color(seeds: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            weight = cv2.boxFilter(seeds, -1, size, normalize=False)
-            selected = np.zeros_like(colors)
-            cv2.copyTo(colors, seeds.astype(np.uint8), selected)
-            total = cv2.boxFilter(selected, -1, size, normalize=False)
-            return total, weight
-
-        key_color, key_weight = local_color(key_seeds)
-        foreground, foreground_weight = local_color(foreground_seeds)
-        # Solve only in the narrow band that has samples on both sides.
-        # Keeping full-frame color algebra out of the hot path matters at 720p.
-        edge = np.nonzero((support > 0) & (key_weight >= 2.0) & (foreground_weight >= 2.0))
-        samples = colors[edge]
-        local_key = key_color[edge] / key_weight[edge][:, None]
-        local_foreground = foreground[edge] / foreground_weight[edge][:, None]
+        # Nearest verified colors follow illumination along the contour. A box
+        # average can mix skin, dark wood and hair into a fictitious foreground.
+        key_distance, key_labels = cv2.distanceTransformWithLabels(
+            (1 - key_seeds).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
+        )
+        foreground_distance, foreground_labels = cv2.distanceTransformWithLabels(
+            (1 - foreground_seeds).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
+        )
+        edge = np.nonzero(unknown & (key_distance <= radius) & (foreground_distance <= radius))
+        samples = colors[edge].astype(np.float32)
+        key_pixels = np.flatnonzero(key_seeds)
+        foreground_pixels = np.flatnonzero(foreground_seeds)
+        flat_colors = colors.reshape(-1, 3)
+        local_key = flat_colors[key_pixels[key_labels[edge] - 1]].astype(np.float32)
+        local_foreground = flat_colors[foreground_pixels[foreground_labels[edge] - 1]].astype(np.float32)
         direction = local_key - local_foreground
         separation = np.sum(direction * direction, axis=1)
         projected = np.sum((samples - local_foreground) * direction, axis=1)
@@ -266,7 +371,9 @@ class MaskRefiner:
         sample_chroma = samples / np.maximum(np.sum(samples, axis=1)[:, None], 1.0)
         key_chroma = local_key / np.maximum(np.sum(local_key, axis=1)[:, None], 1.0)
         fabric_edge = (
-            candidate[edge] & (np.abs(sample_sat - key_sat) < 0.06)
+            (cv2.dilate(core, kernel)[edge] > 0)
+            & (distance[hsv[:, :, 0][edge]] <= 4)
+            & (np.abs(sample_sat - key_sat) < 0.06)
             & (np.linalg.norm(sample_chroma - key_chroma, axis=1) < 0.12)
             & (residual > 3.0 ** 2)
         )

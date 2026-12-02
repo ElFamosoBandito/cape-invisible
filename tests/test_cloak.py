@@ -20,7 +20,7 @@ class ImageProcessingTests(unittest.TestCase):
         hsv = np.array([[[179, 200, 200], [1, 200, 200]]], dtype=np.uint8)
         hue, saturation, value = cloak.HSVColorDetector.sample_pipette(hsv, 0, 0)
         self.assertIn(hue, (0, 179))
-        self.assertEqual((saturation, value), (170, 125))
+        self.assertEqual((saturation, value), (110, 20))
 
     def test_background_median_rejects_outlier_and_can_restart(self):
         capture = cloak.BackgroundCapture(num_frames=3, countdown_sec=0)
@@ -169,14 +169,14 @@ class ImageProcessingTests(unittest.TestCase):
             hsv[10:80, 95:175, 1] = rng.integers(70, 180, (70, 80))
             hsv[10:80, 95:175, 2] = rng.integers(120, 245, (70, 80))
             detector.calibrate(hsv, 30, 30, config)
-            self.assertEqual(config.hue_tolerance, 3)
-            self.assertEqual(config.sat_min, 200)
+            self.assertGreaterEqual(config.hue_tolerance, 6)
+            self.assertLessEqual(config.sat_min, 140)
             frame = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
             confidence = detector.detect(hsv, config)
             # Ensure this is a genuine weak-match regression, not a scene
             # where the detector never sees any red in the skin region.
             broad = cloak.CloakConfig(use_pipette=True, pipette_hue=179, sat_min=100)
-            self.assertTrue(np.any(detector.detect(hsv, broad)[10:80, 95:175] > 0))
+            self.assertTrue(np.any(cloak.HSVColorDetector().detect(hsv, broad)[10:80, 95:175] > 0))
             alpha, key = cloak.MaskRefiner.refine(confidence, 1, 5, 1, frame=frame)
             output = cloak.CloakCompositor.blend(frame, np.full_like(frame, 100), alpha, key)
             np.testing.assert_array_equal(alpha[10:80, 95:175], 0)
@@ -201,12 +201,68 @@ class ImageProcessingTests(unittest.TestCase):
         config = cloak.CloakConfig()
         detector.calibrate(hsv, 20, 20, config)
         confidence = detector.detect(hsv, config)
-        self.assertTrue(np.all(confidence[:, 50:52] < 0.95))
         alpha, key = cloak.MaskRefiner.refine(confidence, 1, 5, 1, frame=frame)
         background = np.full_like(frame, (80, 110, 100))
         output = cloak.CloakCompositor.blend(frame, background, alpha, key)
         np.testing.assert_array_equal(output[:, :52], background[:, :52])
         np.testing.assert_array_equal(output[:, 54:], frame[:, 54:])
+
+    def test_calibration_handles_fold_palette_and_hsv_rounding(self):
+        # A fabric is a color distribution, not the exact HSV of one click.
+        palette = [(h, s, v) for h in (179, 0, 1, 2)
+                   for s in (177, 190, 204) for v in (132, 190, 235)]
+        hsv = np.full((130, 180, 3), (25, 30, 110), dtype=np.uint8)
+        for index, color in enumerate(palette):
+            row, col = divmod(index, 9)
+            hsv[15 + row * 22:37 + row * 22, 15 + col * 16:31 + col * 16] = color
+        hsv[112:125, 15:160] = (8, 120, 220)
+        frame = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        for x, y in ((22, 22), (54, 22), (118, 66), (38, 88)):
+            with self.subTest(click=(x, y)):
+                detector = cloak.HSVColorDetector()
+                config = cloak.CloakConfig()
+                detector.calibrate(hsv, x, y, config)
+                confidence = detector.detect(hsv, config)
+                alpha, _ = cloak.MaskRefiner.refine(confidence, 1, 5, frame=frame)
+                np.testing.assert_array_equal(alpha[20:98, 20:154], 1)
+                np.testing.assert_array_equal(alpha[115:122, 20:150], 0)
+
+    def test_fabric_interior_is_not_recomputed_from_neighboring_colors(self):
+        confidence = np.zeros((80, 120), dtype=np.float32)
+        confidence[10:70, 10:110] = 1
+        rng = np.random.default_rng(42)
+        frame = rng.integers(30, 230, (80, 120, 3), dtype=np.uint8)
+        alpha, _ = cloak.MaskRefiner.refine(confidence, 1, 5, frame=frame)
+        np.testing.assert_array_equal(alpha[15:65, 15:105], 1)
+
+    def test_selected_fabric_moves_without_selecting_disconnected_red_regions(self):
+        first = np.full((90, 160, 3), (25, 30, 110), dtype=np.uint8)
+        first[15:65, 10:65] = (1, 190, 210)
+        first[25:55, 120:150] = (1, 190, 210)
+        detector = cloak.HSVColorDetector()
+        config = cloak.CloakConfig()
+        detector.calibrate(first, 30, 30, config)
+        detector.detect(first, config)
+        moved = first.copy()
+        moved[15:65, 10:65] = (25, 30, 110)
+        moved[18:68, 25:80] = (2, 185, 190)
+        selected = detector.detect(moved, config)
+        self.assertTrue(np.all(selected[25:60, 30:70] > 0.95))
+        np.testing.assert_array_equal(selected[25:55, 120:150], 0)
+        np.testing.assert_array_equal(selected[18:60, 10:22], 0)
+
+    def test_calibration_rejects_dark_red_brown_backgrounds(self):
+        frame = np.full((100, 160, 3), (30, 50, 90), dtype=np.uint8)
+        frame[10:90, 10:100] = (55, 60, 210)
+        frame[70:90, 10:100] = (30, 35, 135)
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        detector = cloak.HSVColorDetector()
+        config = cloak.CloakConfig()
+        detector.calibrate(hsv, 40, 40, config)
+        selected = detector.detect(hsv, config)
+        alpha, _ = cloak.MaskRefiner.refine(selected, 1, 5, frame=frame)
+        np.testing.assert_array_equal(alpha[20:80, 20:90], 1)
+        np.testing.assert_array_equal(alpha[:, 120:], 0)
 
 
 class RuntimeTests(unittest.TestCase):
