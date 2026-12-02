@@ -53,10 +53,11 @@ python invisibility_cloak.py --help
 
 ## Fonctionnement
 
-Le fond est calculé par médiane de plusieurs images. Chaque image de la webcam
-est ensuite convertie en HSV pour isoler la couleur du tissu. Des opérations
-morphologiques nettoient le masque, un dégradé extérieur adoucit les contours, puis une fusion
-alpha remplace la zone détectée par le fond.
+Le fond est calculé par médiane de plusieurs images. La détection HSV donne une
+mesure progressive de présence du tissu. Au bord, les couleurs du tissu et
+du premier plan sont estimées localement pour calculer leur proportion dans
+chaque pixel. La fusion retire la contribution colorée du tissu avant d’ajouter
+le fond : cela réduit les liserés sans élargir le masque sur les doigts.
 
 ## Dépannage
 
@@ -65,10 +66,12 @@ alpha remplace la zone détectée par le fond.
   *Réglages Système → Confidentialité et sécurité → Appareil photo*.
 - **Contours ou détection imprécis :** utilisez la pipette et les réglages (`T`).
   Préférez un tissu uni bien éclairé et recapturez le fond (`B`) si la scène change.
-  Dans les réglages, `Expansion` étend la zone remplacée pour couvrir le liseré
-  coloré ; `Feather` adoucit sa bordure extérieure sans rendre le tissu transparent.
-  Augmentez légèrement `Expansion` si un liseré persiste, ou réduisez-la si des
-  détails voisins disparaissent.
+  `Cleanup` enlève les petites taches isolées sans modifier les contours.
+  `Feather` règle le rayon d’estimation des couleurs autour du bord ; `Expansion`
+  étend cette recherche sans agrandir la découpe. Commencez avec leurs valeurs
+  par défaut (`1`, `5` et `1`). Évitez les valeurs trop grandes près des doigts.
+  Si la peau et le tissu ont une couleur proche, un tissu vert ou bleu facilite
+  leur séparation.
 - **Affichage lent :** essayez `--width 640 --height 480`.
 - **Fenêtre indisponible :** l’application nécessite un bureau graphique et
   `opencv-python` avec affichage, pas la variante `opencv-python-headless`.

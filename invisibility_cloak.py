@@ -3,9 +3,9 @@
 
 4-stage Computer Vision pipeline:
   1. BackgroundCapture : countdown + pixel-by-pixel median over 30 frames
-  2. HSVColorDetector  : HSV thresholding (Red/Green/Blue presets + mouse pipette)
-  3. MaskRefiner       : morphological cleanup + outward edge feathering
-  4. CloakCompositor   : floating-point alpha blending
+  2. HSVColorDetector  : Soft HSV key (Red/Green/Blue presets + mouse pipette)
+  3. MaskRefiner       : local color matting with subpixel edges
+  4. CloakCompositor   : alpha compositing with edge color decontamination
 
 Quick start:
   python3 invisibility_cloak.py
@@ -51,8 +51,8 @@ class CloakConfig:
     hue_tolerance: int = 10
     sat_min: int = 120
     val_min: int = 50
-    cleanup: int = 3
-    expansion: int = 3
+    cleanup: int = 1
+    expansion: int = 1
     feather: int = 5
 
 
@@ -105,42 +105,32 @@ class BackgroundCapture:
 
 
 class HSVColorDetector:
-    """Stage 2: Robust HSV thresholding with circular hue wrap-around and mouse pipette."""
-
-    @staticmethod
-    def build_hue_ranges(center_hue: int, tolerance: int) -> list[tuple[int, int]]:
-        """Return one or two [low, high] hue intervals inside OpenCV's [0, 179] range."""
-        tol = int(np.clip(tolerance, 1, 89))
-        center = center_hue % 180
-        low = center - tol
-        high = center + tol
-
-        if low < 0:
-            return [(0, min(179, high)), (max(0, 180 + low), 179)]
-        if high > 179:
-            return [(max(0, low), 179), (0, min(179, high - 180))]
-        return [(low, high)]
+    """Stage 2: Soft HSV confidence with circular hue wrap-around and mouse pipette."""
 
     def detect(self, hsv_frame: np.ndarray, config: CloakConfig) -> np.ndarray:
-        """Build a binary uint8 mask (0 or 255) for the target cloak color."""
-        s_min = int(np.clip(config.sat_min, 0, 255))
-        v_min = int(np.clip(config.val_min, 0, 255))
+        """Return continuous key confidence, including partially mixed edge pixels."""
+        center = (
+            config.pipette_hue if config.use_pipette
+            else PRESET_DEFAULTS[config.preset]["hue"]
+        )
+        hue = np.arange(256, dtype=np.float32) % 180
+        distance = np.abs(hue - center % 180)
+        distance = np.minimum(distance, 180.0 - distance)
+        tolerance = float(np.clip(config.hue_tolerance, 1, 89))
 
-        if config.use_pipette:
-            ranges = self.build_hue_ranges(config.pipette_hue, config.hue_tolerance)
-        elif config.preset == "Rouge":
-            tol = int(np.clip(config.hue_tolerance, 1, 45))
-            ranges = [(0, min(179, tol)), (max(0, 180 - tol), 179)]
-        else:
-            center = PRESET_DEFAULTS[config.preset]["hue"]
-            ranges = self.build_hue_ranges(center, config.hue_tolerance)
+        def ramp(values: np.ndarray, low: float, high: float) -> np.ndarray:
+            t = np.clip((values - low) / (high - low), 0.0, 1.0)
+            return t * t * (3.0 - 2.0 * t)
 
-        combined = np.zeros(hsv_frame.shape[:2], dtype=np.uint8)
-        for h_low, h_high in ranges:
-            lower = np.array([h_low, s_min, v_min], dtype=np.uint8)
-            upper = np.array([h_high, 255, 255], dtype=np.uint8)
-            combined = cv2.bitwise_or(combined, cv2.inRange(hsv_frame, lower, upper))
-        return combined
+        hue_score = 1.0 - ramp(distance, max(0.0, tolerance - 2.0), tolerance + 2.0)
+        levels = np.arange(256, dtype=np.float32)
+        sat_min = float(np.clip(config.sat_min, 0, 255))
+        val_min = float(np.clip(config.val_min, 0, 255))
+        # A calibrated saturated fabric still has desaturated, mixed edge pixels.
+        sat_score = ramp(levels, min(30.0, max(-1.0, sat_min - 40.0)), max(1.0, sat_min))
+        val_score = ramp(levels, max(-1.0, val_min - 35.0), max(1.0, val_min))
+        h, s, v = cv2.split(hsv_frame)
+        return cv2.LUT(h, hue_score) * cv2.LUT(s, sat_score) * cv2.LUT(v, val_score)
 
     @staticmethod
     def sample_pipette(
@@ -166,51 +156,102 @@ class HSVColorDetector:
 
 
 class MaskRefiner:
-    """Stage 3: Clean the mask and feather outward to cover color fringes."""
+    """Estimate fabric coverage from local fabric and foreground colors."""
 
     @staticmethod
     def refine(
-        raw_mask: np.ndarray, cleanup: int, feather: int, expansion: int = 3
-    ) -> np.ndarray:
-        """Return a normalized float32 alpha mask in [0.0, 1.0]."""
-        mask = raw_mask
+        confidence: np.ndarray,
+        cleanup: int,
+        feather: int,
+        expansion: int = 1,
+        *,
+        frame: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return fabric coverage and its local BGR color for spill-free compositing.
 
+        Edge pixels are mixtures C = (1 - alpha) * foreground + alpha * fabric.
+        Local samples on either side let us estimate alpha without dilating over
+        fingers. Feather controls the sampling radius, not a blur across skin.
+        """
+        confidence = np.clip(confidence, 0.0, 1.0).astype(np.float32)
         if cleanup > 0:
-            k_size = 2 * cleanup + 1
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
-            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
-
-        if expansion > 0:
-            dilate_size = 2 * expansion + 1
-            dilate_kernel = cv2.getStructuringElement(
-                cv2.MORPH_ELLIPSE, (dilate_size, dilate_size)
+            # Remove isolated specks without opening/closing finger contours.
+            count, labels, stats, _ = cv2.connectedComponentsWithStats(
+                (confidence > 0.05).astype(np.uint8), connectivity=8
             )
-            mask = cv2.dilate(mask, dilate_kernel, iterations=1)
+            keep = np.zeros(count, dtype=bool)
+            keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= (2 * cleanup + 1) ** 2
+            confidence = np.where(keep[labels], confidence, 0.0)
 
-        if feather <= 0 or not np.any(mask):
-            return mask.astype(np.float32) / 255.0
+        colors = frame.astype(np.float32)
+        if feather <= 0 or not np.any(confidence):
+            return confidence, colors
 
-        # A symmetric blur makes the cloth partially visible again at its edge.
-        # Keep the expanded core opaque; soften only the surrounding pixels.
-        distance = cv2.distanceTransform(255 - mask, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
-        transition = np.clip(distance / (feather + 1.0), 0.0, 1.0)
-        smoothstep = transition * transition * (3.0 - 2.0 * transition)
-        return (1.0 - smoothstep).astype(np.float32)
+        core = (confidence >= 0.95).astype(np.uint8)
+        outside = (confidence <= 0.05).astype(np.uint8)
+        kernel = np.ones((3, 3), dtype=np.uint8)
+        key_seeds = cv2.erode(core, kernel).astype(np.float32)
+        foreground_seeds = cv2.erode(outside, kernel).astype(np.float32)
+        radius = max(2, feather + expansion)
+        size = (2 * radius + 1, 2 * radius + 1)
+
+        def local_color(seeds: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            weight = cv2.boxFilter(seeds, -1, size, normalize=False)
+            selected = np.zeros_like(colors)
+            cv2.copyTo(colors, seeds.astype(np.uint8), selected)
+            total = cv2.boxFilter(selected, -1, size, normalize=False)
+            return total, weight
+
+        key_color, key_weight = local_color(key_seeds)
+        foreground, foreground_weight = local_color(foreground_seeds)
+        # Solve only in the narrow band that has samples on both sides.
+        # Keeping full-frame color algebra out of the hot path matters at 720p.
+        edge = np.nonzero((key_weight >= 2.0) & (foreground_weight >= 2.0))
+        samples = colors[edge]
+        local_key = key_color[edge] / key_weight[edge][:, None]
+        local_foreground = foreground[edge] / foreground_weight[edge][:, None]
+        direction = local_key - local_foreground
+        separation = np.sum(direction * direction, axis=1)
+        projected = np.sum((samples - local_foreground) * direction, axis=1)
+        coverage = np.clip(projected / np.maximum(separation, 1.0), 0.0, 1.0)
+
+        # Reject ambiguous color pairs and colors that don't fit a two-color edge.
+        reconstructed = local_foreground + coverage[:, None] * direction
+        residual = np.sum((samples - reconstructed) ** 2, axis=1)
+        reliable = (separation >= 30.0 ** 2) & (residual <= 25.0 ** 2)
+        alpha = confidence.copy()
+        alpha[edge] = np.where(reliable, coverage, confidence[edge])
+        alpha[alpha < 0.01] = 0.0
+        alpha[alpha > 0.99] = 1.0
+        # Only use a local fabric estimate where the color model is trustworthy.
+        colors[edge] = np.where(reliable[:, None], local_key, samples)
+        return alpha, colors
 
 
 class CloakCompositor:
-    """Stage 4: Real-time floating-point alpha blending between live frame and background."""
+    """Replace fabric and subtract its color from partially covered edge pixels."""
 
     @staticmethod
     def blend(
-        frame: np.ndarray, background: np.ndarray, mask_float: np.ndarray
+        frame: np.ndarray,
+        background: np.ndarray,
+        mask_float: np.ndarray,
+        key_color: np.ndarray | None = None,
     ) -> np.ndarray:
-        alpha = mask_float[..., None]
-        blended = frame.astype(np.float32) * (1.0 - alpha) + background.astype(
-            np.float32
-        ) * alpha
-        return np.clip(blended, 0, 255).astype(np.uint8)
+        output = frame.copy()
+        cv2.copyTo(background, (mask_float >= 1.0).astype(np.uint8), output)
+        edge = np.nonzero((mask_float > 0.0) & (mask_float < 1.0))
+        alpha = mask_float[edge][:, None]
+        live = frame[edge].astype(np.float32)
+        backdrop = background[edge].astype(np.float32)
+        if key_color is None:
+            blended = live * (1.0 - alpha) + backdrop * alpha
+        else:
+            # Subtract the fabric already mixed into the camera pixel before
+            # adding the new background. Ordinary blending leaves a red halo.
+            blended = live + alpha * (backdrop - key_color[edge])
+        output[edge] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+        return output
 
 
 def render_hsv_columns(hsv_frame: np.ndarray) -> np.ndarray:
@@ -532,14 +573,14 @@ def main() -> int:
             last_hsv_frame = hsv_frame
             raw_mask = detector.detect(hsv_frame, config)
 
-            # Stage 3: Cleanup, fringe coverage and outward feathering
-            mask_float = refiner.refine(
-                raw_mask, config.cleanup, config.feather, config.expansion
+            # Stage 3: Local color matting preserves fine foreground contours
+            mask_float, key_color = refiner.refine(
+                raw_mask, config.cleanup, config.feather, config.expansion, frame=frame
             )
 
             # Stage 4: Alpha blending compositing
             if bg_capture.background is not None and not capturing:
-                cloaked = compositor.blend(frame, bg_capture.background, mask_float)
+                cloaked = compositor.blend(frame, bg_capture.background, mask_float, key_color)
             else:
                 cloaked = frame.copy()
 
