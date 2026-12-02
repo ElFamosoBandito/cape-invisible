@@ -4,8 +4,8 @@
 4-stage Computer Vision pipeline:
   1. BackgroundCapture : countdown + pixel-by-pixel median over 30 frames
   2. HSVColorDetector  : Soft HSV key (Red/Green/Blue presets + mouse pipette)
-  3. MaskRefiner       : local color matting with subpixel edges
-  4. CloakCompositor   : alpha compositing with edge color decontamination
+  3. MaskRefiner       : morphological cleanup + Gaussian alpha feathering
+  4. CloakCompositor   : alpha blending with a decontaminated foreground
 
 Quick start:
   python3 invisibility_cloak.py
@@ -56,7 +56,7 @@ class CloakConfig:
     val_min: int = 50
     cleanup: int = 1
     expansion: int = 1
-    feather: int = 5
+    feather: int = 2
 
 
 class BackgroundCapture:
@@ -279,7 +279,7 @@ class HSVColorDetector:
 
 
 class MaskRefiner:
-    """Estimate fabric coverage from local fabric and foreground colors."""
+    """Clean the fabric mask, remove edge spill and feather the alpha."""
 
     @staticmethod
     def refine(
@@ -290,11 +290,11 @@ class MaskRefiner:
         *,
         frame: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Return fabric coverage and its local BGR color for spill-free compositing.
+        """Return soft fabric coverage and its clean foreground for compositing.
 
         Edge pixels are mixtures C = (1 - alpha) * foreground + alpha * fabric.
-        Local samples on either side let us estimate alpha without dilating over
-        fingers. Feather controls the sampling radius, not a blur across skin.
+        Local color samples remove fabric contamination before the final
+        Gaussian feather. Returns (soft_alpha, clean_foreground).
         """
         confidence = np.clip(confidence, 0.0, 1.0).astype(np.float32)
         # Hysteresis: recover the entire compatible fabric region, including
@@ -306,6 +306,11 @@ class MaskRefiner:
         keep = (seeds >= 3) & (stats[:, cv2.CC_STAT_AREA] >= max(1, (2 * cleanup + 1) ** 2))
         keep[0] = False
         core = keep[labels].astype(np.uint8)
+        if cleanup > 0:
+            size = 2 * cleanup + 1
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+            core = cv2.morphologyEx(core, cv2.MORPH_OPEN, kernel)
+            core = cv2.morphologyEx(core, cv2.MORPH_CLOSE, kernel)
 
         colors = frame.copy()
         alpha = core.astype(np.float32)
@@ -384,18 +389,34 @@ class MaskRefiner:
         alpha[alpha > 0.99] = 1.0
         # Only use a local fabric estimate where the color model is trustworthy.
         colors[edge] = np.where(reliable[:, None], local_key, samples)
-        return alpha, colors
+
+        size = 2 * feather + 1
+        soft_alpha = np.clip(cv2.GaussianBlur(alpha, (size, size), 0), 0.0, 1.0)
+        soft_edge = np.nonzero((soft_alpha > 0.0) & (soft_alpha < 1.0))
+        # Recover foreground color before changing coverage. Otherwise blurring
+        # alpha exposes the original red fabric again on the inside of the edge.
+        original_alpha = alpha[soft_edge][:, None]
+        live = frame[soft_edge].astype(np.float32)
+        clean = (live - original_alpha * colors[soft_edge]) / np.maximum(1.0 - original_alpha, 0.05)
+        if foreground_pixels.size:
+            nearest = frame.reshape(-1, 3)[foreground_pixels[foreground_labels[soft_edge] - 1]]
+            clean = np.where(original_alpha >= 0.95, nearest, clean)
+        else:
+            clean = np.where(original_alpha >= 0.95, live, clean)
+        foreground = frame.astype(np.float32)
+        foreground[soft_edge] = np.clip(clean, 0, 255)
+        return soft_alpha, foreground
 
 
 class CloakCompositor:
-    """Replace fabric and subtract its color from partially covered edge pixels."""
+    """Composite the clean foreground and saved background with a soft alpha."""
 
     @staticmethod
     def blend(
         frame: np.ndarray,
         background: np.ndarray,
         mask_float: np.ndarray,
-        key_color: np.ndarray | None = None,
+        foreground: np.ndarray | None = None,
     ) -> np.ndarray:
         output = frame.copy()
         cv2.copyTo(background, (mask_float >= 1.0).astype(np.uint8), output)
@@ -403,12 +424,9 @@ class CloakCompositor:
         alpha = mask_float[edge][:, None]
         live = frame[edge].astype(np.float32)
         backdrop = background[edge].astype(np.float32)
-        if key_color is None:
-            blended = live * (1.0 - alpha) + backdrop * alpha
-        else:
-            # Subtract the fabric already mixed into the camera pixel before
-            # adding the new background. Ordinary blending leaves a red halo.
-            blended = live + alpha * (backdrop - key_color[edge])
+        if foreground is not None:
+            live = foreground[edge].astype(np.float32)
+        blended = live * (1.0 - alpha) + backdrop * alpha
         output[edge] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
         return output
 
@@ -728,14 +746,14 @@ def main() -> int:
             last_hsv_frame = hsv_frame
             raw_mask = detector.detect(hsv_frame, config)
 
-            # Stage 3: Local color matting preserves fine foreground contours
-            mask_float, key_color = refiner.refine(
+            # Stage 3: Morphological cleanup, edge color correction and Gaussian feather
+            mask_float, foreground = refiner.refine(
                 raw_mask, config.cleanup, config.feather, config.expansion, frame=frame
             )
 
             # Stage 4: Alpha blending compositing
             if bg_capture.background is not None and not capturing:
-                cloaked = compositor.blend(frame, bg_capture.background, mask_float, key_color)
+                cloaked = compositor.blend(frame, bg_capture.background, mask_float, foreground)
             else:
                 cloaked = frame.copy()
 

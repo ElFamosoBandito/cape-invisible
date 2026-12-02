@@ -42,6 +42,36 @@ class ImageProcessingTests(unittest.TestCase):
         self.assertEqual(refined.dtype, np.float32)
         self.assertFalse(refined.any())
 
+    def test_morphology_removes_thin_specks_and_fills_small_holes(self):
+        confidence = np.zeros((90, 100), dtype=np.float32)
+        confidence[20:80, 20:80] = 1
+        confidence[45, 50] = 0
+        confidence[8, 20:60] = 1
+        frame = np.zeros((90, 100, 3), dtype=np.uint8)
+        alpha, _ = cloak.MaskRefiner.refine(confidence, cleanup=1, feather=0, frame=frame)
+        self.assertEqual(alpha[45, 50], 1)
+        np.testing.assert_array_equal(alpha[8], 0)
+        np.testing.assert_array_equal(alpha[30:70, 30:70], 1)
+
+    def test_gaussian_feather_makes_a_gradual_bounded_edge(self):
+        confidence = np.zeros((50, 100), dtype=np.float32)
+        confidence[:, :50] = 1
+        frame = np.full((50, 100, 3), (110, 140, 180), dtype=np.uint8)
+        frame[:, :50] = (30, 30, 200)
+        widths = []
+        for feather in (1, 4):
+            alpha, foreground = cloak.MaskRefiner.refine(confidence, 0, feather, frame=frame)
+            edge = alpha[25]
+            self.assertTrue(np.all(np.diff(edge) <= 0))
+            self.assertTrue(np.all((edge >= 0) & (edge <= 1)))
+            np.testing.assert_array_equal(edge[:40], 1)
+            np.testing.assert_array_equal(edge[60:], 0)
+            widths.append(np.count_nonzero((edge > 0) & (edge < 1)))
+            output = cloak.CloakCompositor.blend(frame, np.full_like(frame, 90), alpha, foreground)
+            # Feathering must not expose the red fabric on the inside edge.
+            self.assertLess(float(np.max(output[25, 45:50, 2])), 150)
+        self.assertGreater(widths[1], widths[0])
+
     def test_alpha_blending_preserves_endpoints_and_midpoint(self):
         frame = np.full((1, 3, 3), 100, dtype=np.uint8)
         background = np.full_like(frame, 200)
@@ -77,17 +107,24 @@ class ImageProcessingTests(unittest.TestCase):
         live, background, expected, coverage = self.render_fingers()
         config = cloak.CloakConfig()
         confidence = cloak.HSVColorDetector().detect(cv2.cvtColor(live, cv2.COLOR_BGR2HSV), config)
-        alpha, key = cloak.MaskRefiner.refine(
+        alpha, cleaned_foreground = cloak.MaskRefiner.refine(
             confidence, config.cleanup, config.feather, config.expansion, frame=live
         )
-        output = cloak.CloakCompositor.blend(live, background, alpha, key)
-        edge = (coverage > 0.02) & (coverage < 0.98)
+        output = cloak.CloakCompositor.blend(live, background, alpha, cleaned_foreground)
+        # Compare with a softly feathered reference, rather than expecting the
+        # old unblurred silhouette after explicitly requesting Gaussian blur.
+        expected_alpha = cv2.GaussianBlur(coverage, (5, 5), 0)
+        expected = ((1 - expected_alpha[..., None]) * [95, 155, 215]
+                    + expected_alpha[..., None] * [115, 130, 135])
+        edge = (expected_alpha > 0.02) & (expected_alpha < 0.98)
         error = np.abs(output.astype(np.float32) - expected)
         self.assertLess(float(np.mean(error[edge])), 3.0)
-        self.assertLess(float(np.mean(np.abs(alpha[edge] - coverage[edge]))), 0.04)
-        # No expansion over opaque skin, including narrow fingertips.
-        np.testing.assert_array_equal(output[coverage == 0], live[coverage == 0])
-        np.testing.assert_array_equal(output[coverage == 1], background[coverage == 1])
+        self.assertLess(float(np.mean(np.abs(alpha[edge] - expected_alpha[edge]))), 0.04)
+        # Feathering changes edge pixels; the opaque interiors stay untouched.
+        skin_interior = cv2.erode((coverage == 0).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        key_interior = cv2.erode((coverage == 1).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        np.testing.assert_array_equal(output[skin_interior], live[skin_interior])
+        np.testing.assert_array_equal(output[key_interior], background[key_interior])
         self.assertTrue(np.all(np.isfinite(alpha)))
         self.assertEqual(alpha.dtype, np.float32)
 
@@ -96,7 +133,7 @@ class ImageProcessingTests(unittest.TestCase):
         foreground = np.array([[[100, 160, 220]]], dtype=np.float32)
         live = ((key + foreground) / 2).astype(np.uint8)
         background = np.array([[[120, 130, 140]]], dtype=np.uint8)
-        result = cloak.CloakCompositor.blend(live, background, np.array([[0.5]], dtype=np.float32), key)
+        result = cloak.CloakCompositor.blend(live, background, np.array([[0.5]], dtype=np.float32), foreground)
         np.testing.assert_array_equal(result, (foreground + background) / 2)
 
     def test_pipette_keeps_desaturated_mixed_edges_in_the_matte(self):
@@ -110,9 +147,11 @@ class ImageProcessingTests(unittest.TestCase):
         background = np.broadcast_to(backdrop, live.shape).astype(np.uint8).copy()
         config = cloak.CloakConfig(use_pipette=True, pipette_hue=0, sat_min=200)
         confidence = cloak.HSVColorDetector().detect(cv2.cvtColor(live, cv2.COLOR_BGR2HSV), config)
-        alpha, key = cloak.MaskRefiner.refine(confidence, 1, 5, 1, frame=live)
-        output = cloak.CloakCompositor.blend(live, background, alpha, key)
-        edge = (coverage > 0) & (coverage < 1)
+        alpha, cleaned_foreground = cloak.MaskRefiner.refine(confidence, 1, 5, 1, frame=live)
+        output = cloak.CloakCompositor.blend(live, background, alpha, cleaned_foreground)
+        softened = cv2.GaussianBlur(coverage, (11, 11), 0)
+        expected = foreground * (1 - softened[..., None]) + backdrop * softened[..., None]
+        edge = (softened > 0) & (softened < 1)
         self.assertLess(float(np.mean(np.abs(output.astype(np.float32) - expected)[edge])), 2.0)
 
     def test_finger_edges_tolerate_sensor_noise_and_compression(self):
@@ -124,11 +163,13 @@ class ImageProcessingTests(unittest.TestCase):
         live = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
         config = cloak.CloakConfig()
         confidence = cloak.HSVColorDetector().detect(cv2.cvtColor(live, cv2.COLOR_BGR2HSV), config)
-        alpha, key = cloak.MaskRefiner.refine(confidence, 1, 5, 1, frame=live)
-        output = cloak.CloakCompositor.blend(live, background, alpha, key)
-        edge = (coverage > 0.02) & (coverage < 0.98)
+        alpha, cleaned_foreground = cloak.MaskRefiner.refine(confidence, 1, 2, 1, frame=live)
+        output = cloak.CloakCompositor.blend(live, background, alpha, cleaned_foreground)
+        softened = cv2.GaussianBlur(coverage, (5, 5), 0)
+        expected = (1 - softened[..., None]) * [95, 155, 215] + softened[..., None] * [115, 130, 135]
+        edge = (softened > 0.02) & (softened < 0.98)
         self.assertLess(float(np.mean(np.abs(output.astype(np.float32) - expected)[edge])), 8.0)
-        skin = coverage == 0
+        skin = cv2.erode((coverage == 0).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
         self.assertLess(float(np.mean(np.abs(output.astype(np.float32) - live)[skin])), 2.0)
 
     def test_empty_and_full_masks_stay_unchanged(self):
@@ -136,10 +177,10 @@ class ImageProcessingTests(unittest.TestCase):
         for value in (0.0, 1.0):
             with self.subTest(value=value):
                 confidence = np.full((21, 21), value, dtype=np.float32)
-                alpha, key = cloak.MaskRefiner.refine(confidence, cleanup=1, feather=5, frame=frame)
+                alpha, cleaned_foreground = cloak.MaskRefiner.refine(confidence, cleanup=1, feather=5, frame=frame)
                 np.testing.assert_array_equal(alpha, value)
                 self.assertEqual(alpha.dtype, np.float32)
-                self.assertTrue(np.all(np.isfinite(key)))
+                self.assertTrue(np.all(np.isfinite(cleaned_foreground)))
 
     def test_edge_controls_can_be_disabled(self):
         confidence = np.zeros((21, 21), dtype=np.float32)
@@ -177,8 +218,8 @@ class ImageProcessingTests(unittest.TestCase):
             # where the detector never sees any red in the skin region.
             broad = cloak.CloakConfig(use_pipette=True, pipette_hue=179, sat_min=100)
             self.assertTrue(np.any(cloak.HSVColorDetector().detect(hsv, broad)[10:80, 95:175] > 0))
-            alpha, key = cloak.MaskRefiner.refine(confidence, 1, 5, 1, frame=frame)
-            output = cloak.CloakCompositor.blend(frame, np.full_like(frame, 100), alpha, key)
+            alpha, cleaned_foreground = cloak.MaskRefiner.refine(confidence, 1, 5, 1, frame=frame)
+            output = cloak.CloakCompositor.blend(frame, np.full_like(frame, 100), alpha, cleaned_foreground)
             np.testing.assert_array_equal(alpha[10:80, 95:175], 0)
             np.testing.assert_array_equal(output[10:80, 95:175], frame[10:80, 95:175])
             np.testing.assert_array_equal(alpha[20:70, 20:60], 1)
@@ -186,8 +227,8 @@ class ImageProcessingTests(unittest.TestCase):
     def test_large_weak_matches_without_fabric_are_untouched(self):
         confidence = np.full((60, 80), 0.8, dtype=np.float32)
         frame = np.full((60, 80, 3), (95, 140, 200), dtype=np.uint8)
-        alpha, key = cloak.MaskRefiner.refine(confidence, 1, 5, frame=frame)
-        output = cloak.CloakCompositor.blend(frame, np.zeros_like(frame), alpha, key)
+        alpha, cleaned_foreground = cloak.MaskRefiner.refine(confidence, 1, 5, frame=frame)
+        output = cloak.CloakCompositor.blend(frame, np.zeros_like(frame), alpha, cleaned_foreground)
         np.testing.assert_array_equal(alpha, 0)
         np.testing.assert_array_equal(output, frame)
 
@@ -201,11 +242,13 @@ class ImageProcessingTests(unittest.TestCase):
         config = cloak.CloakConfig()
         detector.calibrate(hsv, 20, 20, config)
         confidence = detector.detect(hsv, config)
-        alpha, key = cloak.MaskRefiner.refine(confidence, 1, 5, 1, frame=frame)
+        alpha, cleaned_foreground = cloak.MaskRefiner.refine(confidence, 1, 5, 1, frame=frame)
         background = np.full_like(frame, (80, 110, 100))
-        output = cloak.CloakCompositor.blend(frame, background, alpha, key)
-        np.testing.assert_array_equal(output[:, :52], background[:, :52])
-        np.testing.assert_array_equal(output[:, 54:], frame[:, 54:])
+        output = cloak.CloakCompositor.blend(frame, background, alpha, cleaned_foreground)
+        np.testing.assert_array_equal(output[:, :44], background[:, :44])
+        np.testing.assert_array_equal(output[:, 60:], frame[:, 60:])
+        # The transition may contain foreground, but not a saturated red rim.
+        self.assertLess(float(np.max(output[:, 48:54, 2])), 150.0)
 
     def test_calibration_handles_fold_palette_and_hsv_rounding(self):
         # A fabric is a color distribution, not the exact HSV of one click.
@@ -233,7 +276,7 @@ class ImageProcessingTests(unittest.TestCase):
         rng = np.random.default_rng(42)
         frame = rng.integers(30, 230, (80, 120, 3), dtype=np.uint8)
         alpha, _ = cloak.MaskRefiner.refine(confidence, 1, 5, frame=frame)
-        np.testing.assert_array_equal(alpha[15:65, 15:105], 1)
+        np.testing.assert_array_equal(alpha[20:60, 20:100], 1)
 
     def test_selected_fabric_moves_without_selecting_disconnected_red_regions(self):
         first = np.full((90, 160, 3), (25, 30, 110), dtype=np.uint8)

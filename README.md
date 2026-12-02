@@ -60,9 +60,11 @@ zones détectées avec certitude, puis suivies d’une image à l’autre. Cela 
 traiter chaque nuance du tissu comme une couleur différente ou de sélectionner
 une tache rouge isolée sur le visage.
 
-L’intérieur du tissu reste entièrement remplacé. Seule une bande autour du
-contour fait l’objet d’un calcul de transparence à partir des couleurs voisines.
-La fusion retire la contribution colorée du tissu avant d’ajouter le fond.
+Le masque est nettoyé par ouverture puis fermeture morphologique, avec un noyau
+elliptique. Les couleurs voisines permettent de retirer les résidus de tissu sur
+les bords, puis un flou gaussien adoucit le masque alpha. La fusion utilise
+`premier_plan_nettoyé * (1 - alpha) + fond * alpha`. Le nettoyage des couleurs
+évite de réintroduire du rouge lorsque le flou rend le bord partiellement transparent.
 
 ## Dépannage
 
@@ -73,10 +75,12 @@ La fusion retire la contribution colorée du tissu avant d’ajouter le fond.
   Cliquez au centre du tissu, loin des doigts et de la bordure, pour recalibrer
   la teinte, sa tolérance et les seuils de saturation et de luminosité.
   Préférez un tissu uni bien éclairé et recapturez le fond (`B`) si la scène change.
-  `Cleanup` enlève les petites taches isolées sans modifier les contours.
-  `Feather` règle le rayon d’estimation des couleurs autour du bord ; `Expansion`
-  étend cette recherche sans agrandir la découpe. Commencez avec leurs valeurs
-  par défaut (`1`, `5` et `1`). Évitez les valeurs trop grandes près des doigts.
+  `Cleanup` règle l’ouverture et la fermeture du masque ; des valeurs élevées
+  peuvent supprimer les petits détails. `Feather` règle le rayon du flou gaussien
+  en pixels (`2` donne un noyau de `5 × 5` ; `0` désactive le lissage).
+  `Expansion` étend la recherche des couleurs voisines pour corriger les bords.
+  Commencez avec leurs valeurs par défaut (`1`, `2` et `1`). Évitez les valeurs
+  trop grandes près des doigts.
   Si la peau et le tissu ont une couleur proche, un tissu vert ou bleu facilite
   leur séparation.
 - **Affichage lent :** essayez `--width 640 --height 480`.
