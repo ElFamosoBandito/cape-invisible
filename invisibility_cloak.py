@@ -341,7 +341,31 @@ class MaskRefiner:
         distance = np.abs(hue - center)
         distance = np.minimum(distance, 180.0 - distance)
         contaminated = (cv2.LUT(hsv[:, :, 0], distance) <= 6) & (hsv[:, :, 1] >= 25)
-        foreground_seeds = cv2.erode((~contaminated).astype(np.uint8), kernel).astype(np.float32)
+        # A brown wall or skin can share the fabric's hue while having very
+        # different channel ratios. Keep those local foreground references.
+        key_axis = int(np.argmax(cv2.cvtColor(
+            np.array([[[center, 255, 255]]], dtype=np.uint8), cv2.COLOR_HSV2BGR
+        )[0, 0]))
+        key_samples = frame[::8, ::8][core[::8, ::8] > 0]
+        if not key_samples.size:
+            key_samples = frame[core > 0][::64]
+        key_reference = np.median(key_samples, axis=0)
+        channels = cv2.split(frame)
+        denominator = cv2.max(channels[key_axis], 1)
+        different_chroma = np.zeros(core.shape, dtype=bool)
+        for channel in range(3):
+            if channel == key_axis:
+                continue
+            limit = key_reference[channel] / max(float(key_reference[key_axis]), 1.0) + 0.12
+            ratio = cv2.divide(channels[channel], denominator, scale=255)
+            different_chroma |= ratio > min(255.0, limit * 255.0)
+        # A desaturated pixel right on the boundary may still contain fabric.
+        # Admit same-hue foreground by its ratios only beyond that mixed band.
+        margin = max(3, feather + expansion + 2)
+        sampling_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * margin + 1, 2 * margin + 1))
+        different_chroma &= cv2.dilate(core, sampling_kernel) == 0
+        foreground_candidates = ((~contaminated) | different_chroma) & (core == 0)
+        foreground_seeds = cv2.erode(foreground_candidates.astype(np.uint8), kernel).astype(np.float32)
         radius = max(3, 2 * (feather + expansion))
         # Nearest verified colors follow illumination along the contour. A box
         # average can mix skin, dark wood and hair into a fictitious foreground.
@@ -387,24 +411,18 @@ class MaskRefiner:
         alpha[edge] = np.where(reliable, coverage, alpha[edge])
         alpha[alpha < 0.01] = 0.0
         alpha[alpha > 0.99] = 1.0
-        # Only use a local fabric estimate where the color model is trustworthy.
-        colors[edge] = np.where(reliable[:, None], local_key, samples)
-
         size = 2 * feather + 1
         soft_alpha = np.clip(cv2.GaussianBlur(alpha, (size, size), 0), 0.0, 1.0)
         soft_edge = np.nonzero((soft_alpha > 0.0) & (soft_alpha < 1.0))
-        # Recover foreground color before changing coverage. Otherwise blurring
-        # alpha exposes the original red fabric again on the inside of the edge.
-        original_alpha = alpha[soft_edge][:, None]
-        live = frame[soft_edge].astype(np.float32)
-        clean = (live - original_alpha * colors[soft_edge]) / np.maximum(1.0 - original_alpha, 0.05)
+        # Extend verified foreground colors into the transition instead of
+        # subtracting the key and dividing by a nearly zero foreground alpha.
+        # Every reconstructed edge color is an observed camera color, so the
+        # operation cannot manufacture negative RGB values that clip to black.
+        foreground = frame.astype(np.float32)
         if foreground_pixels.size:
             nearest = frame.reshape(-1, 3)[foreground_pixels[foreground_labels[soft_edge] - 1]]
-            clean = np.where(original_alpha >= 0.95, nearest, clean)
-        else:
-            clean = np.where(original_alpha >= 0.95, live, clean)
-        foreground = frame.astype(np.float32)
-        foreground[soft_edge] = np.clip(clean, 0, 255)
+            has_key = alpha[soft_edge] > 0.01
+            foreground[soft_edge] = np.where(has_key[:, None], nearest, foreground[soft_edge])
 
         # A camera can bleed the key channel into pixels that the alpha model
         # rejected entirely. Blurring alpha doesn't remove that residual color.
@@ -421,17 +439,15 @@ class MaskRefiner:
             pixels = np.nonzero(fringe)
             reference = frame.reshape(-1, 3)[foreground_pixels[foreground_labels[pixels] - 1]].astype(np.float32)
             corrected = foreground[pixels].copy()
-            key_axis = int(np.argmax(cv2.cvtColor(
-                np.array([[[center, 255, 255]]], dtype=np.uint8), cv2.COLOR_HSV2BGR
-            )[0, 0]))
             other_axes = [channel for channel in range(3) if channel != key_axis]
             neutral = corrected[:, other_axes].sum(axis=1)
             reference_neutral = reference[:, other_axes].sum(axis=1)
             expected_key = reference[:, key_axis] * neutral / np.maximum(reference_neutral, 1.0)
-            # Preserve the non-key channels and their texture; suppress only
-            # the chromatic excess responsible for a red/green/blue outline.
-            corrected[:, key_axis] = np.minimum(corrected[:, key_axis], expected_key)
-            foreground[pixels] = corrected
+            # Restore the whole observed foreground color rather than removing
+            # one channel's energy, which can turn a colored fringe into black.
+            excess = np.maximum(corrected[:, key_axis] - expected_key, 0.0)
+            strength = np.clip(excess / 30.0, 0.0, 1.0)[:, None]
+            foreground[pixels] = corrected * (1.0 - strength) + reference * strength
         return soft_alpha, foreground
 
 

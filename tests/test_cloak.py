@@ -86,6 +86,47 @@ class ImageProcessingTests(unittest.TestCase):
         self.assertLessEqual(int(np.max(output[:, 40:42, 2])), 105)
         np.testing.assert_array_equal(output[:, 48:], frame[:, 48:])
 
+    def test_dark_fabric_fringe_cannot_create_a_black_outline(self):
+        foreground_color = np.array([110, 130, 160], dtype=np.uint8)
+        background_color = np.array([120, 140, 150], dtype=np.uint8)
+        frame = np.full((40, 100, 3), foreground_color, dtype=np.uint8)
+        frame[:, :40] = (20, 20, 210)
+        frame[:, 40] = (5, 15, 145)
+        frame[:, 41] = (5, 10, 90)
+        confidence = np.zeros((40, 100), dtype=np.float32)
+        confidence[:, :40] = 1
+        alpha, foreground = cloak.MaskRefiner.refine(confidence, 1, 2, frame=frame)
+        output = cloak.CloakCompositor.blend(
+            frame, np.full_like(frame, background_color), alpha, foreground
+        )
+        # A soft edge between these two bright surfaces must stay within their
+        # color range, rather than clipping a recovered color toward black.
+        lower = np.minimum(foreground_color, background_color).astype(int) - 1
+        upper = np.maximum(foreground_color, background_color).astype(int) + 1
+        self.assertTrue(np.all(output[:, 35:46].astype(int) >= lower))
+        self.assertTrue(np.all(output[:, 35:46].astype(int) <= upper))
+        np.testing.assert_array_equal(output[:, 48:], frame[:, 48:])
+
+    def test_reddish_foreground_does_not_sample_distant_dark_background(self):
+        foreground_color = np.array([60, 75, 160], dtype=np.uint8)
+        background_color = np.array([100, 110, 120], dtype=np.uint8)
+        frame = np.full((40, 100, 3), (20, 20, 20), dtype=np.uint8)
+        frame[:, :40] = (20, 20, 210)
+        frame[:, 40:60] = foreground_color
+        confidence = np.zeros((40, 100), dtype=np.float32)
+        confidence[:, :40] = 1
+        alpha, foreground = cloak.MaskRefiner.refine(confidence, 1, 2, frame=frame)
+        output = cloak.CloakCompositor.blend(
+            frame, np.full_like(frame, background_color), alpha, foreground
+        )
+        # This warm foreground shares the red hue, but its RGB ratios clearly
+        # differ from the fabric. It is the local reference, not the black area.
+        lower = np.minimum(foreground_color, background_color).astype(int) - 1
+        upper = np.maximum(foreground_color, background_color).astype(int) + 1
+        self.assertTrue(np.all(output[:, 36:45].astype(int) >= lower))
+        self.assertTrue(np.all(output[:, 36:45].astype(int) <= upper))
+        np.testing.assert_array_equal(output[:, 45:58], frame[:, 45:58])
+
     def test_alpha_blending_preserves_endpoints_and_midpoint(self):
         frame = np.full((1, 3, 3), 100, dtype=np.uint8)
         background = np.full_like(frame, 200)

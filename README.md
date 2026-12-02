@@ -61,12 +61,13 @@ traiter chaque nuance du tissu comme une couleur différente ou de sélectionner
 une tache rouge isolée sur le visage.
 
 Le masque est nettoyé par ouverture puis fermeture morphologique, avec un noyau
-elliptique. Les couleurs voisines permettent de retirer les résidus de tissu sur
-les bords, puis un flou gaussien adoucit le masque alpha. La fusion utilise
+elliptique. Les couleurs de premier plan observées à proximité servent à
+reconstruire le bord, puis un flou gaussien adoucit le masque alpha. La fusion utilise
 `premier_plan_nettoyé * (1 - alpha) + fond * alpha`. Le nettoyage des couleurs
 évite de réintroduire du rouge lorsque le flou rend le bord partiellement transparent.
-Une correction chromatique limitée à deux pixels autour du contour atténue les
-liserés résiduels, y compris juste à l’extérieur du masque alpha.
+Une restauration des couleurs limitée à deux pixels autour du contour atténue
+les liserés résiduels. Elle mélange des couleurs observées, sans soustraire un
+canal, pour éviter de transformer un liseré coloré en bord noir.
 
 ## Dépannage
 
