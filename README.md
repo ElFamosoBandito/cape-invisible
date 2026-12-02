@@ -53,8 +53,11 @@ python invisibility_cloak.py --help
 
 ## Fonctionnement
 
-Le fond est calculé par médiane de plusieurs images. La détection HSV donne une
-mesure progressive de présence du tissu. Au bord, les couleurs du tissu et
+Le fond est calculé par médiane de plusieurs images. La détection HSV identifie
+les zones dont la couleur correspond fortement au tissu. Les correspondances
+faibles sont ignorées ailleurs dans l’image pour limiter les taches sur la peau.
+La pipette adapte la tolérance de teinte et de saturation à l’échantillon prélevé.
+Au bord des zones confirmées, les couleurs du tissu et
 du premier plan sont estimées localement pour calculer leur proportion dans
 chaque pixel. La fusion retire la contribution colorée du tissu avant d’ajouter
 le fond : cela réduit les liserés sans élargir le masque sur les doigts.
@@ -65,6 +68,8 @@ le fond : cela réduit les liserés sans élargir le masque sur les doigts.
   un autre index avec `--camera`. Sur macOS, autorisez le terminal dans
   *Réglages Système → Confidentialité et sécurité → Appareil photo*.
 - **Contours ou détection imprécis :** utilisez la pipette et les réglages (`T`).
+  Cliquez au centre du tissu, loin des doigts et de la bordure, pour recalibrer
+  la teinte, sa tolérance et les seuils de saturation et de luminosité.
   Préférez un tissu uni bien éclairé et recapturez le fond (`B`) si la scène change.
   `Cleanup` enlève les petites taches isolées sans modifier les contours.
   `Feather` règle le rayon d’estimation des couleurs autour du bord ; `Expansion`

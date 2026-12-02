@@ -20,7 +20,7 @@ class ImageProcessingTests(unittest.TestCase):
         hsv = np.array([[[179, 200, 200], [1, 200, 200]]], dtype=np.uint8)
         hue, saturation, value = cloak.HSVColorDetector.sample_pipette(hsv, 0, 0)
         self.assertIn(hue, (0, 179))
-        self.assertEqual((saturation, value), (145, 125))
+        self.assertEqual((saturation, value), (170, 125))
 
     def test_background_median_rejects_outlier_and_can_restart(self):
         capture = cloak.BackgroundCapture(num_frames=3, countdown_sec=0)
@@ -155,6 +155,58 @@ class ImageProcessingTests(unittest.TestCase):
         self.assertEqual(confidence[0, 4], 0.0)
         self.assertTrue(np.all(np.diff(confidence[0, :5]) < 0))
         np.testing.assert_allclose(confidence[0, 1:4], confidence[0, 5:8][::-1])
+
+    def test_pipette_calibrates_tolerance_and_preserves_warm_skin(self):
+        detector = cloak.HSVColorDetector()
+        config = cloak.CloakConfig()
+        rng = np.random.default_rng(42)
+        for _ in range(5):
+            hsv = np.full((90, 180, 3), (25, 30, 110), dtype=np.uint8)
+            hsv[5:85, 5:70] = (179, 230, 150)
+            # A large noisy face/hand region, including reddish low-saturation
+            # patches that used to survive component filtering and be removed.
+            hsv[10:80, 95:175, 0] = rng.integers(0, 15, (70, 80))
+            hsv[10:80, 95:175, 1] = rng.integers(70, 180, (70, 80))
+            hsv[10:80, 95:175, 2] = rng.integers(120, 245, (70, 80))
+            detector.calibrate(hsv, 30, 30, config)
+            self.assertEqual(config.hue_tolerance, 3)
+            self.assertEqual(config.sat_min, 200)
+            frame = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+            confidence = detector.detect(hsv, config)
+            # Ensure this is a genuine weak-match regression, not a scene
+            # where the detector never sees any red in the skin region.
+            broad = cloak.CloakConfig(use_pipette=True, pipette_hue=179, sat_min=100)
+            self.assertTrue(np.any(detector.detect(hsv, broad)[10:80, 95:175] > 0))
+            alpha, key = cloak.MaskRefiner.refine(confidence, 1, 5, 1, frame=frame)
+            output = cloak.CloakCompositor.blend(frame, np.full_like(frame, 100), alpha, key)
+            np.testing.assert_array_equal(alpha[10:80, 95:175], 0)
+            np.testing.assert_array_equal(output[10:80, 95:175], frame[10:80, 95:175])
+            np.testing.assert_array_equal(alpha[20:70, 20:60], 1)
+
+    def test_large_weak_matches_without_fabric_are_untouched(self):
+        confidence = np.full((60, 80), 0.8, dtype=np.float32)
+        frame = np.full((60, 80, 3), (95, 140, 200), dtype=np.uint8)
+        alpha, key = cloak.MaskRefiner.refine(confidence, 1, 5, frame=frame)
+        output = cloak.CloakCompositor.blend(frame, np.zeros_like(frame), alpha, key)
+        np.testing.assert_array_equal(alpha, 0)
+        np.testing.assert_array_equal(output, frame)
+
+    def test_saturated_red_rim_under_different_lighting_is_fully_removed(self):
+        frame = np.full((40, 100, 3), (110, 130, 140), dtype=np.uint8)
+        frame[:, :50] = (20, 20, 190)
+        frame[:, 50] = (38, 18, 170)
+        frame[:, 51] = (10, 10, 70)
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        detector = cloak.HSVColorDetector()
+        config = cloak.CloakConfig()
+        detector.calibrate(hsv, 20, 20, config)
+        confidence = detector.detect(hsv, config)
+        self.assertTrue(np.all(confidence[:, 50:52] < 0.95))
+        alpha, key = cloak.MaskRefiner.refine(confidence, 1, 5, 1, frame=frame)
+        background = np.full_like(frame, (80, 110, 100))
+        output = cloak.CloakCompositor.blend(frame, background, alpha, key)
+        np.testing.assert_array_equal(output[:, :52], background[:, :52])
+        np.testing.assert_array_equal(output[:, 54:], frame[:, 54:])
 
 
 class RuntimeTests(unittest.TestCase):
